@@ -30,11 +30,17 @@ public class SeckillActivity {
 
     public static List<String> keys(long id) {
         return Arrays.asList("seckill:activity:" + id, "seckill:stock:" + id, "seckill:buyers:" + id,
-                "seckill:records:" + id, "seckill:pending:" + id, "seckill:pause:" + id, "seckill:order:" + id);
+                "seckill:records:" + id, "seckill:pending:" + id, "seckill:pause:" + id, "seckill:order:" + id,
+                "seckill:created:" + id, "seckill:delivery:" + id);
     }
 
     public String reserve(long voucher, long user, long id) {
         return redis.execute(script, keys(voucher), "reserve", "" + voucher, "" + user, "" + id);
+    }
+
+    public boolean update(String op, long voucher, long user, long id, long time, String status) {
+        return "OK".equals(redis.execute(script, keys(voucher), op, "" + voucher, "" + user,
+                "" + id, "" + time, status));
     }
 
     public void pending(long id) {
@@ -87,10 +93,11 @@ public class SeckillActivity {
         Map<String,Object> report = new LinkedHashMap<>();
         report.put("mysql", db.queryForMap("SELECT stock,init_state FROM tb_seckill_voucher WHERE voucher_id=?", id));
         report.put("orders", db.queryForList("SELECT id,user_id FROM tb_voucher_order WHERE voucher_id=?", id));
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < k.size(); i++) {
+            if (i == 5 || i == 6) continue;
             String key = k.get(i);
             try {
-                Object data = i == 1 ? redis.opsForValue().get(key) : i == 4 ?
+                Object data = i == 1 ? redis.opsForValue().get(key) : (i == 4 || i == 7) ?
                         redis.opsForZSet().rangeWithScores(key,0,-1) : redis.opsForHash().entries(key);
                 report.put(key, Boolean.TRUE.equals(redis.hasKey(key)) ? data : "UNKNOWN");
             } catch (org.springframework.dao.DataAccessException e) {

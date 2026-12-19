@@ -1,5 +1,5 @@
--- KEYS: activity, stock, buyers, records, pending, pause, legacy buyers
-local activity, stock, buyers, records, pending, pause, legacy = unpack(KEYS)
+-- KEYS: activity, stock, buyers, records, pending, pause, legacy buyers, created, delivery
+local activity, stock, buyers, records, pending, pause, legacy, created, delivery = unpack(KEYS)
 local op, voucher, user, id = unpack(ARGV)
 local function stop()
     redis.call('set', pause, '1')
@@ -9,9 +9,24 @@ if op == 'close' then
     redis.call('set', pause, 'closed')
     return 'OK'
 end
+if op == 'check' or op == 'complete' or op == 'delivery' then
+    local time = ARGV[5]
+    if redis.call('hget',buyers,user) ~= id or redis.call('hget',records,id) ~= user..':'..voucher..':'..time
+        or not redis.call('zscore',created,'_') or not redis.call('zscore',pending,'_') then return 'MISMATCH' end
+    local done = redis.call('zscore',created,id)
+    local waiting = redis.call('zscore',pending,id)
+    if (done and waiting) or (done or waiting) ~= time then return 'MISMATCH' end
+    if op == 'complete' and not done then
+        redis.call('zadd',created,time,id)
+        redis.call('zrem',pending,id)
+    elseif op == 'delivery' and redis.call('hget',delivery,id) ~= 'SENT' then
+        redis.call('hset',delivery,id,ARGV[6])
+    end
+    return 'OK'
+end
 if redis.call('exists', pause) == 1 then return 'UNAVAILABLE' end
 if redis.call('exists', legacy) == 1 then return stop() end
-local count = redis.call('exists', activity, stock, buyers, records, pending)
+local count = redis.call('exists', activity, stock, buyers, records, pending, created, delivery)
 if count == 0 then
     if op == 'open' then return stop() end
     if op ~= 'stage' then return 'UNAVAILABLE' end
@@ -20,18 +35,22 @@ if count == 0 then
     redis.call('hset', buyers, '_', '1')
     redis.call('hset', records, '_', '1')
     redis.call('zadd', pending, 0, '_')
+    redis.call('zadd', created, 0, '_')
+    redis.call('hset', delivery, '_','1')
     return 'OK'
 end
 for i, expected in ipairs({'hash','string','hash','hash','zset'}) do
     if redis.call('type', KEYS[i]).ok ~= expected then return stop() end
 end
+if redis.call('type',created).ok ~= 'zset' or not redis.call('zscore',created,'_')
+    or redis.call('type',delivery).ok ~= 'hash' or redis.call('hget',delivery,'_') ~= '1' then return stop() end
 local state, first, last, initial = unpack(redis.call('hmget',activity,'state','start','end','initial'))
 local remaining = redis.call('get',stock)
 local size = redis.call('hlen', buyers)
 if not tonumber(first) or not tonumber(last) or not tonumber(initial)
     or not remaining:match('^%d+$') or tostring(tonumber(remaining)) ~= remaining
     or tonumber(initial) - tonumber(remaining) ~= size - 1
-    or redis.call('hlen', records) ~= size or redis.call('zcard', pending) ~= size
+    or redis.call('hlen', records) ~= size or redis.call('zcard', pending) + redis.call('zcard',created) ~= size + 1
     or redis.call('hget',buyers,'_') ~= '1' or redis.call('hget',records,'_') ~= '1'
     or not redis.call('zscore',pending,'_') then return stop() end
 if op == 'stage' or op == 'open' then
@@ -49,7 +68,10 @@ if now >= tonumber(last) then return 'ENDED' end
 if not user:match('^[1-9]%d*$') or not id:match('^[1-9]%d*$') then return 'UNAVAILABLE' end
 local old = redis.call('hget', buyers, user)
 if old then
-    local score = redis.call('zscore',pending,old)
+    local pendingTime = redis.call('zscore',pending,old)
+    local createdTime = redis.call('zscore',created,old)
+    if pendingTime and createdTime then return stop() end
+    local score = pendingTime or createdTime
     if not score or redis.call('hget',records,old) ~= user..':'..voucher..':'..score then return stop() end
     return 'OLD:'..old
 end
@@ -59,4 +81,5 @@ redis.call('decr', stock)
 redis.call('hset', buyers, user,id)
 redis.call('hset', records,id,user..':'..voucher..':'..now)
 redis.call('zadd', pending,now,id)
-return 'NEW'
+redis.call('hset',delivery,id,'PENDING',id..':attempts','1')
+return 'NEW:'..now

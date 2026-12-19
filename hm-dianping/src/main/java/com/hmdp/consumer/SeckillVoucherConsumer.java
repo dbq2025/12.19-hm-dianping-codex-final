@@ -1,44 +1,72 @@
 package com.hmdp.consumer;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hmdp.entity.VoucherOrder;
 import com.hmdp.service.IVoucherOrderService;
+import com.hmdp.service.impl.SeckillActivity;
+import com.hmdp.service.impl.SeckillOrderTransaction;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.springframework.kafka.annotation.KafkaListener;
-import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
-
-import javax.annotation.Resource;
 
 @Slf4j
 @Component
-// @KafkaListener(id = "multiGroup", topics = "greeting")
+@RequiredArgsConstructor
 public class SeckillVoucherConsumer {
+    public static final String TOPIC = "seckill-voucher-order";
+    public static final String ID = "seckill-v1";
+    private final IVoucherOrderService orders;
+    private final SeckillOrderTransaction results;
+    private final SeckillActivity activity;
+    private final ObjectMapper mapper;
 
-    @Resource
-    private IVoucherOrderService voucherOrderService;
+    private long id(JsonNode value) {
+        if (!value.isTextual() || !value.asText().matches("[1-9][0-9]{0,18}"))
+            throw new IllegalArgumentException("invalid id");
+        return Long.parseLong(value.asText());
+    }
 
-    /**
-     * 【秒杀链路消息队列使用】-3
-     * Kafka 监听消费秒杀订单消息
-     * 指定之前创建的containerFactory
-     */
-    /*@KafkaListener(
-            containerFactory = "seckillVoucherOrderKafkaListenerContainerFactory",
-            topics = "seckill-voucher-order"
-    )*/
-    public void processMessage(ConsumerRecord<String, Object> record, Acknowledgment ack) {
+    public JsonNode validate(String key, String value) {
+        JsonNode json;
         try {
-            // 获取消息内的数据
-            VoucherOrder order = (VoucherOrder) record.value();
-            // 生成订单 扣减库存 等等操作
-            voucherOrderService.createVoucherOrder(order);
-            // 业务成功后提交确认ack
-            ack.acknowledge();
-        } catch (Exception e) {
-            log.error("消费异常: topic={}, offset={}, 原因={}", record.topic(), record.offset(), e.getMessage());
-            // 不要 acknowledge(), 直接让异常向上抛出, 让 errorHandler 处理
-            throw new RuntimeException("Deserialization failed", e);
+            json = mapper.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readTree(value);
+        } catch (Exception invalid) {
+            throw new IllegalArgumentException("invalid JSON");
         }
+        if (json == null || !json.path("version").isInt() || json.path("version").asInt() != 1
+                || !json.path("acceptedAt").isIntegralNumber() || !json.path("acceptedAt").canConvertToLong()
+                || json.path("acceptedAt").asLong() <= 0 || !Long.toString(id(json.path("orderId"))).equals(key))
+            throw new IllegalArgumentException("invalid envelope");
+        id(json.path("userId"));
+        id(json.path("voucherId"));
+        return json;
+    }
+
+    public VoucherOrder verifiedOrder(String key, JsonNode json) {
+        long order = Long.parseLong(key);
+        long user = json.get("userId").asLong();
+        long voucher = json.get("voucherId").asLong();
+        long time = json.get("acceptedAt").asLong();
+        VoucherOrder entity = new VoucherOrder().setId(order).setUserId(user).setVoucherId(voucher);
+        results.alreadyCreated(entity); // Reject conflicting identities and terminal decisions before dispatch.
+        if (!activity.update("check",voucher,user,order,time,""))
+            throw new IllegalArgumentException("reservation mismatch");
+        return entity;
+    }
+
+    @KafkaListener(id=ID, idIsGroup=false, topics=TOPIC, containerFactory="orderFactory",
+            autoStartup="${hmdp.seckill.consume:false}")
+    public void processMessage(ConsumerRecord<String,String> record) {
+        JsonNode json = validate(record.key(),record.value());
+        VoucherOrder entity = verifiedOrder(record.key(),json);
+        IVoucherOrderService.Creation result = orders.createVoucherOrder(entity);
+        log.info("Seckill {} order={} partition={} offset={}",result,entity.getId(),record.partition(),record.offset());
+        long time = json.get("acceptedAt").asLong();
+        if (!activity.update("complete",entity.getVoucherId(),entity.getUserId(),entity.getId(),time,""))
+            throw new IllegalStateException("reservation completion failed");
     }
 }

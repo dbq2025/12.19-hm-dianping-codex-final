@@ -1,5 +1,7 @@
 package com.hmdp.service.impl;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hmdp.consumer.SeckillVoucherConsumer;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.VoucherOrder;
@@ -21,6 +23,7 @@ import javax.annotation.Resource;
  * @author 虎哥
  * @since 2021-12-22
  */
+@lombok.extern.slf4j.Slf4j
 @Service
 public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, VoucherOrder> implements IVoucherOrderService {
 
@@ -33,6 +36,19 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Resource
     private KafkaTemplate<String, Object> kafkaTemplate;
 
+    @Resource
+    private ObjectMapper mapper;
+
+    private void delivery(long voucher, long user, long order, long time, Throwable error) {
+        String state = error == null ? "SENT" : "FAILED:" + error.getClass().getSimpleName();
+        try {
+            if (!activity.update("delivery",voucher,user,order,time,state))
+                log.warn("Delivery mismatch order={}",order);
+        } catch (RuntimeException unavailable) {
+            log.warn("Delivery status unavailable order={} state={}",order,state);
+        }
+    }
+
     @Override
     public Result seckillVoucher(Long voucherId) {
         Long userId = UserHolder.getUser().getId();
@@ -42,17 +58,18 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         if ("EMPTY".equals(result)) return Result.fail("库存不足");
         if ("EARLY".equals(result)) return Result.fail("活动未开始");
         if ("ENDED".equals(result)) return Result.fail("活动已结束");
-        if (!"NEW".equals(result)) return Result.fail("秒杀库存暂不可用");
-
-        VoucherOrder voucherOrder = new VoucherOrder();
-        voucherOrder.setId(orderId);    // 订单ID
-        voucherOrder.setUserId(userId); // 用户ID
-        voucherOrder.setVoucherId(voucherId); // 优惠券ID
-
-        // 3.指定Topic发送Kafka消息  【秒杀链路消息队列使用】-2
-        kafkaTemplate.send("seckill-voucher-order", voucherOrder.toString());
-
-        // 4.返回订单id
+        if (result == null || !result.startsWith("NEW:")) return Result.fail("秒杀库存暂不可用");
+        long time = Long.parseLong(result.substring(4));
+        String key = Long.toString(orderId);
+        String message = mapper.createObjectNode().put("version",1).put("orderId",key)
+                .put("userId",userId.toString()).put("voucherId",voucherId.toString()).put("acceptedAt",time).toString();
+        try {
+            kafkaTemplate.send(SeckillVoucherConsumer.TOPIC,key,message).addCallback(
+                    sent -> delivery(voucherId,userId,orderId,time,null),
+                    error -> delivery(voucherId,userId,orderId,time,error));
+        } catch (RuntimeException error) {
+            delivery(voucherId,userId,orderId,time,error);
+        }
         return Result.ok(orderId);
     }
 
