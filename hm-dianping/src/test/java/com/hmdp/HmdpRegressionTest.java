@@ -73,6 +73,8 @@ public final class HmdpRegressionTest {
     private final SeckillOrderRegression orders;
     private final SeckillActivity activity;
     private long outageId;
+    private final ConfigurableApplicationContext context;
+    private volatile String sendFault = "";
     private final List<String> sends = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final KafkaListenerEndpointRegistry listeners;
     private final IVoucherService vouchers;
@@ -83,15 +85,23 @@ public final class HmdpRegressionTest {
 
     private HmdpRegressionTest(ConfigurableApplicationContext context, String project) {
         this.project = project;
+        this.context = context;
         activity = context.getBean(SeckillActivity.class);
         IVoucherOrderService service = context.getBean(IVoucherOrderService.class);
         @SuppressWarnings("unchecked")
         KafkaTemplate<String,Object> original = (KafkaTemplate<String,Object>) ReflectionTestUtils.getField(service,"kafkaTemplate");
         ReflectionTestUtils.setField(service,"kafkaTemplate",new KafkaTemplate<String,Object>(original.getProducerFactory()) {
             @Override
-            public ListenableFuture<SendResult<String,Object>> send(String topic, Object data) {
+            public ListenableFuture<SendResult<String,Object>> send(String topic, String key, Object data) {
                 sends.add(data.toString());
-                return original.send(topic,data);
+                if ("sync".equals(sendFault)) throw new IllegalStateException("injected");
+                if ("async".equals(sendFault)) {
+                    org.springframework.util.concurrent.SettableListenableFuture<SendResult<String,Object>> failed =
+                            new org.springframework.util.concurrent.SettableListenableFuture<>();
+                    failed.setException(new IllegalStateException("injected"));
+                    return failed;
+                }
+                return original.send(topic,key,data);
             }
         });
         redis = context.getBean(StringRedisTemplate.class);
@@ -122,7 +132,8 @@ public final class HmdpRegressionTest {
         }));
         ConfigurableApplicationContext context = application.run(
                 "--server.address=127.0.0.1",
-                "--server.port=18081",
+                "--server.port=" + (args.length == 0 ? "18081" : "0"),
+                "--hmdp.seckill.consume=false",
                 "--spring.datasource.url=jdbc:mysql://127.0.0.1:13307/hmdp?serverTimezone=UTC&useSSL=false&allowPublicKeyRetrieval=true",
                 "--spring.datasource.username=hmdp",
                 "--spring.datasource.hikari.connection-init-sql=SET SESSION innodb_lock_wait_timeout=2",
@@ -133,6 +144,11 @@ public final class HmdpRegressionTest {
                 "--logging.level.com.hmdp=INFO"
         );
         try (ConfigurableApplicationContext running = context) {
+            assertEquals("127.0.0.1:19092",context.getEnvironment().getProperty("spring.kafka.bootstrap-servers"));
+            if (args.length == 1 && "crash".equals(args[0]) && "test".equals(mode)) {
+                KafkaRegression.child(context);
+                return;
+            }
             if ("serve".equals(mode)) {
                 Path stopSignal = Paths.get(runDirectory, "stop");
                 while (!Files.exists(stopSignal)) {
@@ -164,16 +180,29 @@ public final class HmdpRegressionTest {
         verify("feed cursor across equal timestamps", this::feed);
         verify("active regular voucher in shop listing", this::regularVoucher);
         verify("T03 migration", this::migrateActivity);
-        verify("new seckill voucher list and Redis stock initialization", this::newVoucher);
-        verify("20 clients, 5 reservations and Redis duplicate replay", this::seckill);
-        verify("seckill reservations match MySQL orders and stock", this::seckillPersistence);
-        verify("T03 initialization interruptions and close race", this::interruptActivity);
-        verify("T03 bounds and shutdown", this::bounds);
-        verify("T03 duplicate and missing keys", this::duplicates);
         verify("T02 migration and historical orders", orders::migration);
         verify("T02 replay, identity conflicts and termination", orders::replay);
         verify("T02 concurrent single purchase and oversell protection", orders::competition);
         verify("T02 rollback and lock timeout recovery", orders::rollback);
+        if (failed != 0) throw new AssertionError("Prerequisites failed");
+        verify("T04 start", () -> {
+            org.springframework.kafka.listener.MessageListenerContainer listener = listeners.getListenerContainer("seckill-v1");
+            listener.start();
+            await(() -> listener.getAssignedPartitions() != null && !listener.getAssignedPartitions().isEmpty(),30);
+        });
+        if (failed != 0) throw new AssertionError("No listener");
+        verify("seckill reservations match MySQL orders and stock", this::seckillPersistence);
+        verify("T04 sends, pause, duplicate and replay", this::sendAndPause);
+        verify("T04 isolation and rollback", () -> new KafkaRegression(context).isolation(addVoucher("T04 quarantine")));
+        listeners.getListenerContainer("seckill-v1").stop();
+        verify("T04 crash before offset commit", () -> new KafkaRegression(context).restart(addVoucher("T04 restart")));
+        listeners.getListenerContainer("seckill-v1").stop();
+        verify("new seckill voucher list and Redis stock initialization", this::newVoucher);
+        verify("20 clients, 5 reservations and Redis duplicate replay", this::seckill);
+
+        verify("T03 initialization interruptions and close race", this::interruptActivity);
+        verify("T03 bounds and shutdown", this::bounds);
+        verify("T03 duplicate and missing keys", this::duplicates);
         verify("Redis interruption and recovery", this::redisRecovery);
         verify("MySQL interruption and recovery", this::mysqlRecovery);
         System.out.printf("REGRESSION TOTAL: %d passed, %d failed%n", passed, failed);
@@ -499,15 +528,17 @@ public final class HmdpRegressionTest {
         assertEquals("0", stock);
         assertEquals(users, members);
         assertEquals(6L,redis.opsForHash().size("seckill:records:" + voucher).longValue());
-        assertEquals(6L,redis.opsForZSet().size("seckill:pending:" + voucher).longValue());
+        assertPersisted(voucher, accepted);
+        new KafkaRegression(context).probe(voucher,accepted);
+        await(() -> redis.opsForZSet().size("seckill:created:" + voucher) == 6L,5);
+        assertEquals(1L,redis.opsForZSet().size("seckill:pending:" + voucher).longValue());
         accepted.forEach((order,user) -> {
             assertEquals(order.toString(), redis.opsForHash().get("seckill:buyers:" + voucher, user.toString()));
-            long time = redis.opsForZSet().score("seckill:pending:" + voucher, order.toString()).longValue();
+            long time = redis.opsForZSet().score("seckill:created:" + voucher, order.toString()).longValue();
             assertEquals(user + ":" + voucher + ":" + time, redis.opsForHash().get("seckill:records:" + voucher, order.toString()));
         });
         System.out.println("T01 Spring Kafka listener IDs=" +
                 (listeners == null ? "registry unavailable" : listeners.getListenerContainerIds()));
-        assertPersisted(voucher, accepted);
     }
 
     private void assertPersisted(long voucher, Map<Long, Long> accepted) throws InterruptedException {
@@ -603,9 +634,9 @@ public final class HmdpRegressionTest {
                 Future<String> racing = pool.submit(() -> activity.reserve(id,999,888));
                 closing.get();
                 String result = racing.get();
-                assertTrue("NEW".equals(result) || "UNAVAILABLE".equals(result));
+                assertTrue(result.startsWith("NEW:") || "UNAVAILABLE".equals(result));
                 assertEquals("UNAVAILABLE",activity.reserve(id,998,887));
-                assertEquals("NEW".equals(result) ? "3" : "4",redis.opsForValue().get(keys.get(1)));
+                assertEquals(result.startsWith("NEW:") ? "3" : "4",redis.opsForValue().get(keys.get(1)));
             } finally {
                 pool.shutdownNow();
             }
@@ -632,7 +663,7 @@ public final class HmdpRegressionTest {
             String fixed = lua.replace("local now = clock[1]*1000 + math.floor(clock[2]/1000)", "local now = " + time);
             String result = redis.execute(new DefaultRedisScript<>(fixed,String.class), keys,
                     "reserve",""+id,""+(100+i),""+(9007199254740993L+i));
-            assertEquals(new String[]{"EARLY","NEW","NEW","ENDED"}[i++], result);
+            assertEquals(new String[]{"EARLY","NEW","NEW","ENDED"}[i++], result.split(":")[0]);
         }
         assertEquals("OLD:9007199254740994", activity.reserve(id,101,200));
         activity.close(id);
@@ -641,6 +672,55 @@ public final class HmdpRegressionTest {
         assertThrows(IllegalStateException.class, () -> activity.initialize(id));
         assertEquals("3", redis.opsForValue().get(keys.get(1)));
         assertEquals(before, sends.size());
+    }
+
+    private void sendAndPause() throws Exception {
+        Account user = login(45);
+        for (String fault : new String[]{"sync","async"}) {
+            long voucher = addVoucher("T04 " + fault);
+            sendFault = fault;
+            long id;
+            try {
+                id = success(reserve(voucher,user)).asLong();
+            } finally {
+                sendFault = "";
+            }
+            String key = "seckill:delivery:" + voucher;
+            assertEquals("FAILED:IllegalStateException",redis.opsForHash().get(key,""+id));
+            assertEquals(1L,activity.inspect(voucher).get("stockGap"));
+            assertEquals(id,success(reserve(voucher,user)).asLong());
+        }
+        org.springframework.kafka.listener.MessageListenerContainer listener = listeners.getListenerContainer("seckill-v1");
+        listener.pause();
+        long voucher = success(request(HttpMethod.POST,"/voucher/seckill",null,voucherBody("T04 pause").put("stock",1))).asLong();
+        ExecutorService pool = Executors.newFixedThreadPool(20);
+        long order;
+        long time;
+        int before = sends.size();
+        try {
+            await(listener::isContainerPaused,10);
+            List<Callable<Long>> calls = new ArrayList<>();
+            for (int i=0;i<20;i++) calls.add(() -> success(reserve(voucher,user)).asLong());
+            Set<Long> ids = new LinkedHashSet<>();
+            for (Future<Long> f : pool.invokeAll(calls)) ids.add(f.get());
+            assertEquals(1,ids.size());
+            assertEquals(before+1,sends.size());
+            order = ids.iterator().next();
+            time = redis.opsForZSet().score("seckill:pending:" + voucher,""+order).longValue();
+            await(() -> "SENT".equals(redis.opsForHash().get("seckill:delivery:" + voucher,""+order)),5);
+            assertEquals(1L,activity.inspect(voucher).get("stockGap"));
+            System.out.println("T04 paused: 20 requests, 1 send, gap=1");
+        } finally {
+            pool.shutdownNow();
+            listener.resume();
+        }
+        await(() -> redis.opsForZSet().score("seckill:created:" + voucher,""+order) != null,10);
+        assertEquals(0L,activity.inspect(voucher).get("stockGap"));
+        assertEquals(order,success(reserve(voucher,user)).asLong());
+        assertTrue(activity.update("delivery",voucher,user.id,order,time,"FAILED:late"));
+        assertEquals("SENT",redis.opsForHash().get("seckill:delivery:" + voucher,""+order));
+        assertEquals(before+1,sends.size());
+        System.out.println("T04 resumed: gap=0, original order retained");
     }
 
     private void duplicates() throws Exception {
@@ -653,8 +733,8 @@ public final class HmdpRegressionTest {
             Set<Long> ids = new LinkedHashSet<>();
             for (Future<Long> result : pool.invokeAll(calls)) ids.add(result.get());
             assertEquals(1,ids.size());
-            assertEquals(1L, sends.stream().filter(m -> m.contains("voucherId=" + id + ",")
-                    && m.contains("id=" + ids.iterator().next() + ",")).count());
+            assertEquals(1L, sends.stream().filter(m -> m.contains("\"voucherId\":\"" + id + "\"")
+                    && m.contains("\"orderId\":\"" + ids.iterator().next() + "\"")).count());
             activity.initialize(id);
             assertEquals("0",redis.opsForValue().get(SECKILL_STOCK_KEY + id));
             assertEquals(1L,activity.inspect(id).get("stockGap"));
