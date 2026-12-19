@@ -1,6 +1,13 @@
 package com.hmdp;
 
 import com.hmdp.entity.Voucher;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.SendResult;
+import org.springframework.util.concurrent.ListenableFuture;
+import org.springframework.test.util.ReflectionTestUtils;
+import com.hmdp.service.impl.SeckillActivity;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import com.hmdp.service.IVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -64,6 +71,9 @@ public final class HmdpRegressionTest {
     private final StringRedisTemplate redis;
     private final JdbcTemplate database;
     private final SeckillOrderRegression orders;
+    private final SeckillActivity activity;
+    private long outageId;
+    private final List<String> sends = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final KafkaListenerEndpointRegistry listeners;
     private final IVoucherService vouchers;
     private final TransactionTemplate transaction;
@@ -73,6 +83,17 @@ public final class HmdpRegressionTest {
 
     private HmdpRegressionTest(ConfigurableApplicationContext context, String project) {
         this.project = project;
+        activity = context.getBean(SeckillActivity.class);
+        IVoucherOrderService service = context.getBean(IVoucherOrderService.class);
+        @SuppressWarnings("unchecked")
+        KafkaTemplate<String,Object> original = (KafkaTemplate<String,Object>) ReflectionTestUtils.getField(service,"kafkaTemplate");
+        ReflectionTestUtils.setField(service,"kafkaTemplate",new KafkaTemplate<String,Object>(original.getProducerFactory()) {
+            @Override
+            public ListenableFuture<SendResult<String,Object>> send(String topic, Object data) {
+                sends.add(data.toString());
+                return original.send(topic,data);
+            }
+        });
         redis = context.getBean(StringRedisTemplate.class);
         database = context.getBean(JdbcTemplate.class);
         orders = new SeckillOrderRegression(database, context.getBean(IVoucherOrderService.class));
@@ -142,9 +163,13 @@ public final class HmdpRegressionTest {
         verify("follow, common follows and unfollow", this::follows);
         verify("feed cursor across equal timestamps", this::feed);
         verify("active regular voucher in shop listing", this::regularVoucher);
+        verify("T03 migration", this::migrateActivity);
         verify("new seckill voucher list and Redis stock initialization", this::newVoucher);
-        verify("20 clients, 5 reservations and Redis duplicate rejection", this::seckill);
+        verify("20 clients, 5 reservations and Redis duplicate replay", this::seckill);
         verify("seckill reservations match MySQL orders and stock", this::seckillPersistence);
+        verify("T03 initialization interruptions and close race", this::interruptActivity);
+        verify("T03 bounds and shutdown", this::bounds);
+        verify("T03 duplicate and missing keys", this::duplicates);
         verify("T02 migration and historical orders", orders::migration);
         verify("T02 replay, identity conflicts and termination", orders::replay);
         verify("T02 concurrent single purchase and oversell protection", orders::competition);
@@ -364,7 +389,7 @@ public final class HmdpRegressionTest {
         redis.delete(SECKILL_STOCK_KEY + id);
         expectFailure(reserve(id, account), "秒杀库存暂不可用");
         assertFalse(Boolean.TRUE.equals(redis.hasKey(SECKILL_STOCK_KEY + id)), "Missing stock must never be refilled from MySQL");
-        assertEquals(Long.valueOf(1), redis.opsForSet().size("seckill:order:" + id));
+        assertEquals(Long.valueOf(1), redis.opsForHash().size("seckill:buyers:" + id) - 1L);
 
         LocalDateTime now = LocalDateTime.now();
         Voucher rollback = new Voucher().setShopId(1L).setTitle("Regression rolled back voucher")
@@ -372,7 +397,7 @@ public final class HmdpRegressionTest {
                 .setBeginTime(now.minusHours(1)).setEndTime(now.plusHours(1));
         transaction.executeWithoutResult(status -> {
             vouchers.addSeckillVoucher(rollback);
-            assertEquals("5", redis.opsForValue().get(SECKILL_STOCK_KEY + rollback.getId()));
+            assertNull(redis.opsForValue().get(SECKILL_STOCK_KEY + rollback.getId()));
             status.setRollbackOnly();
         });
         assertNull(redis.opsForValue().get(SECKILL_STOCK_KEY + rollback.getId()));
@@ -390,8 +415,8 @@ public final class HmdpRegressionTest {
         }
         // Warm the Kafka producer with an unrelated voucher and check the duplicate branch while stock remains.
         Account sameUser = login(40);
-        success(reserve(duplicates, sameUser));
-        expectFailure(reserve(duplicates, sameUser), "重复下单");
+        long original = success(reserve(duplicates, sameUser)).asLong();
+        assertEquals(original, success(reserve(duplicates, sameUser)).asLong());
         assertEquals("4", redis.opsForValue().get(SECKILL_STOCK_KEY + duplicates));
 
         ExecutorService workers = Executors.newFixedThreadPool(20);
@@ -411,7 +436,7 @@ public final class HmdpRegressionTest {
         assertEquals(5, successfulReservations.size());
         assertEquals(5, successfulReservations.stream().distinct().count());
         assertEquals("0", redis.opsForValue().get(SECKILL_STOCK_KEY + voucher));
-        assertEquals(Long.valueOf(5), redis.opsForSet().size("seckill:order:" + voucher));
+        assertEquals(Long.valueOf(5), redis.opsForHash().size("seckill:buyers:" + voucher) - 1L);
     }
 
     private void seckillPersistence() throws Exception {
@@ -462,7 +487,8 @@ public final class HmdpRegressionTest {
             }
         }
         String stock = redis.opsForValue().get(SECKILL_STOCK_KEY + voucher);
-        Set<String> members = redis.opsForSet().members("seckill:order:" + voucher);
+        Set<String> members = redis.opsForHash().keys("seckill:buyers:" + voucher).stream()
+                .map(Object::toString).filter(key -> !key.equals("_")).collect(Collectors.toSet());
         Set<String> users = accepted.values().stream().map(String::valueOf).collect(Collectors.toSet());
         System.out.printf("T01 voucher=%d orderToUser=%s soldOut=%d errors=%s redisStock=%s members=%s%n",
                 voucher, accepted, soldOut, errors, stock, members);
@@ -472,6 +498,13 @@ public final class HmdpRegressionTest {
         assertEquals(5, users.size());
         assertEquals("0", stock);
         assertEquals(users, members);
+        assertEquals(6L,redis.opsForHash().size("seckill:records:" + voucher).longValue());
+        assertEquals(6L,redis.opsForZSet().size("seckill:pending:" + voucher).longValue());
+        accepted.forEach((order,user) -> {
+            assertEquals(order.toString(), redis.opsForHash().get("seckill:buyers:" + voucher, user.toString()));
+            long time = redis.opsForZSet().score("seckill:pending:" + voucher, order.toString()).longValue();
+            assertEquals(user + ":" + voucher + ":" + time, redis.opsForHash().get("seckill:records:" + voucher, order.toString()));
+        });
         System.out.println("T01 Spring Kafka listener IDs=" +
                 (listeners == null ? "registry unavailable" : listeners.getListenerContainerIds()));
         assertPersisted(voucher, accepted);
@@ -515,17 +548,137 @@ public final class HmdpRegressionTest {
     private void redisRecovery() throws Exception {
         assertEquals(1, get("/shop/1", null).path("id").asInt());
         verifyRecovery("redis", "/shop/1", 5000, 15, this::voucherCreationWhileRedisIsDown);
+        activity.initialize(outageId);
+        assertEquals("5", redis.opsForValue().get(SECKILL_STOCK_KEY + outageId));
     }
 
     private void voucherCreationWhileRedisIsDown() {
         String title = "Regression creation without Redis";
         Integer seckillRows = database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher", Integer.class);
-        assertOutageResponse("redis voucher creation", 5000,
-                () -> request(HttpMethod.POST, "/voucher/seckill", null, voucherBody(title)));
-        assertEquals(Integer.valueOf(0), database.queryForObject("SELECT COUNT(*) FROM tb_voucher WHERE title = ?", Integer.class, title));
-        assertEquals(seckillRows, database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher", Integer.class));
+        outageId = success(request(HttpMethod.POST, "/voucher/seckill", null, voucherBody(title))).asLong();
+        assertEquals("PENDING", database.queryForObject("SELECT init_state FROM tb_seckill_voucher WHERE voucher_id=?", String.class, outageId));
+        assertEquals(seckillRows + 1, database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher", Integer.class).intValue());
     }
 
+    private void migrateActivity() {
+        for (int i = 0; i < 2; i++) {
+            database.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
+                try (java.sql.Statement statement = connection.createStatement()) {
+                    try {
+                        org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection,
+                                new ClassPathResource("db/t03-migrate.sql"));
+                    } finally {
+                        statement.execute("SET SESSION sql_mode=@t03_mode");
+                    }
+                }
+                return null;
+            });
+        }
+        assertEquals(0, database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher WHERE init_state!='UNKNOWN'",Integer.class).intValue());
+    }
+
+    private void interruptActivity() throws Exception {
+        for (int stock : new int[]{0,5}) {
+            LocalDateTime now = LocalDateTime.now().withNano(0);
+            Voucher invalid = new Voucher().setType(1).setStock(stock).setBeginTime(now)
+                    .setEndTime(stock == 0 ? now.plusMinutes(1) : now.plusNanos(1));
+            assertThrows(IllegalArgumentException.class, () -> vouchers.addSeckillVoucher(invalid));
+            assertNull(invalid.getId());
+        }
+        Account user = login(43);
+        for (String phase : new String[]{"PENDING","READY"}) {
+            long id = addVoucher("T03 stage " + phase);
+            List<String> keys = SeckillActivity.keys(id);
+            // Recreate each interruption point on an unused isolated fixture.
+            redis.opsForHash().put(keys.get(0),"state","STAGED");
+            database.update("UPDATE tb_seckill_voucher SET init_state=? WHERE voucher_id=?",phase,id);
+            expectFailure(reserve(id,user),"秒杀库存暂不可用");
+            activity.initialize(id);
+            success(reserve(id,user));
+            activity.initialize(id);
+            assertEquals("4",redis.opsForValue().get(keys.get(1)));
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            try {
+                Future<?> closing = pool.submit(() -> activity.close(id));
+                Future<String> racing = pool.submit(() -> activity.reserve(id,999,888));
+                closing.get();
+                String result = racing.get();
+                assertTrue("NEW".equals(result) || "UNAVAILABLE".equals(result));
+                assertEquals("UNAVAILABLE",activity.reserve(id,998,887));
+                assertEquals("NEW".equals(result) ? "3" : "4",redis.opsForValue().get(keys.get(1)));
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+    }
+
+    private void bounds() throws Exception {
+        Account user = login(41);
+        int before = sends.size();
+        for (int offset : new int[]{-5, 5}) {
+            LocalDateTime start = LocalDateTime.now().plusHours(offset);
+            long id = success(request(HttpMethod.POST, "/voucher/seckill", null, voucherBody("T03 window")
+                    .put("beginTime",start.toString()).put("endTime",start.plusHours(1).toString()))).asLong();
+            expectFailure(reserve(id,user), offset < 0 ? "活动已结束" : "活动未开始");
+            assertEquals("5",redis.opsForValue().get(SECKILL_STOCK_KEY + id));
+        }
+        long id = addVoucher("T03 clock");
+        List<String> keys = SeckillActivity.keys(id);
+        long start = Long.parseLong(redis.opsForHash().get(keys.get(0),"start").toString());
+        long end = Long.parseLong(redis.opsForHash().get(keys.get(0),"end").toString());
+        String lua = new String(Files.readAllBytes(new ClassPathResource("seckill.lua").getFile().toPath()), "UTF-8");
+        int i = 0;
+        for (long time : new long[]{start-1,start,end-1,end}) {
+            String fixed = lua.replace("local now = clock[1]*1000 + math.floor(clock[2]/1000)", "local now = " + time);
+            String result = redis.execute(new DefaultRedisScript<>(fixed,String.class), keys,
+                    "reserve",""+id,""+(100+i),""+(9007199254740993L+i));
+            assertEquals(new String[]{"EARLY","NEW","NEW","ENDED"}[i++], result);
+        }
+        assertEquals("OLD:9007199254740994", activity.reserve(id,101,200));
+        activity.close(id);
+        activity.close(id);
+        expectFailure(reserve(id,user),"秒杀库存暂不可用");
+        assertThrows(IllegalStateException.class, () -> activity.initialize(id));
+        assertEquals("3", redis.opsForValue().get(keys.get(1)));
+        assertEquals(before, sends.size());
+    }
+
+    private void duplicates() throws Exception {
+        Account user = login(42);
+        long id = success(request(HttpMethod.POST, "/voucher/seckill", null, voucherBody("T03 last").put("stock",1))).asLong();
+        ExecutorService pool = Executors.newFixedThreadPool(20);
+        try {
+            List<Callable<Long>> calls = new ArrayList<>();
+            for (int i=0; i<20; i++) calls.add(() -> success(reserve(id,user)).asLong());
+            Set<Long> ids = new LinkedHashSet<>();
+            for (Future<Long> result : pool.invokeAll(calls)) ids.add(result.get());
+            assertEquals(1,ids.size());
+            assertEquals(1L, sends.stream().filter(m -> m.contains("voucherId=" + id + ",")
+                    && m.contains("id=" + ids.iterator().next() + ",")).count());
+            activity.initialize(id);
+            assertEquals("0",redis.opsForValue().get(SECKILL_STOCK_KEY + id));
+            assertEquals(1L,activity.inspect(id).get("stockGap"));
+            System.out.println("T03 20 requests, distinct originals=" + ids.size());
+        } finally {
+            pool.shutdownNow();
+        }
+        for (int i=0; i<7; i++) {
+            long voucher = addVoucher("T03 fault " + i);
+            success(reserve(voucher,user));
+            List<String> keys = SeckillActivity.keys(voucher);
+            if (i==5) redis.delete(keys);
+            else if (i==6) redis.opsForValue().set(keys.get(2),"wrong");
+            else redis.delete(keys.get(i));
+            int before = sends.size();
+            expectFailure(reserve(voucher,user),"秒杀库存暂不可用");
+            assertEquals(before, sends.size());
+            assertThrows(IllegalStateException.class, () -> activity.initialize(voucher));
+            Map<String,Object> report = activity.inspect(voucher);
+            assertEquals("UNKNOWN",report.get("stockGap"));
+            assertEquals(true,report.get("paused"));
+            assertEquals(i==1 || i==5 ? null : "4",redis.opsForValue().get(keys.get(1)));
+        }
+    }
     private void mysqlRecovery() throws Exception {
         assertEquals(10, get("/shop-type/list", null).size());
         verifyRecovery("mysql", "/shop-type/list", 38000, 30, () -> {});
