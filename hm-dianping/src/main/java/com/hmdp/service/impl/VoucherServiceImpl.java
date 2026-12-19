@@ -9,7 +9,6 @@ import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherService;
 import com.hmdp.service.cache.VoucherListCacheService;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -17,8 +16,6 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 import javax.annotation.Resource;
 import java.util.List;
-
-import static com.hmdp.utils.RedisConstants.SECKILL_STOCK_KEY;
 
 /**
  * <p>
@@ -35,7 +32,7 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
     @Resource
     private ISeckillVoucherService seckillVoucherService;
     @Resource
-    private StringRedisTemplate stringRedisTemplate;
+    private SeckillActivity activity;
     @Resource
     private VoucherListCacheService voucherListCacheService;
 
@@ -50,6 +47,13 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
     @Override
     @Transactional
     public void addSeckillVoucher(Voucher voucher) {
+        if (!Integer.valueOf(1).equals(voucher.getType()) || voucher.getStock() == null || voucher.getStock() <= 0
+                || voucher.getBeginTime() == null || voucher.getEndTime() == null
+                || !voucher.getBeginTime().withNano(0).isBefore(voucher.getEndTime().withNano(0)))
+            throw new IllegalArgumentException("秒杀活动参数无效");
+        voucher.setBeginTime(voucher.getBeginTime().withNano(0));
+        voucher.setEndTime(voucher.getEndTime().withNano(0));
+        voucher.setStatus(1);
         // 保存优惠券
         if (!save(voucher)) {
             throw new IllegalStateException("保存优惠券失败");
@@ -64,21 +68,15 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
             throw new IllegalStateException("保存秒杀信息失败");
         }
 
-        // Redis 初始化失败时让数据库事务回滚，已有库存不得被重新写入。
-        String stockKey = SECKILL_STOCK_KEY + voucher.getId();
-        Boolean initialized = stringRedisTemplate.opsForValue().setIfAbsent(stockKey, voucher.getStock().toString());
-        if (!Boolean.TRUE.equals(initialized)) {
-            throw new IllegalStateException("秒杀库存初始化失败");
-        }
+        long id = voucher.getId();
+        activity.pending(id);
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
-            public void afterCompletion(int status) {
-                if (status == STATUS_ROLLED_BACK) {
-                    try {
-                        stringRedisTemplate.delete(stockKey);
-                    } catch (RuntimeException e) {
-                        log.error("回滚秒杀券 {} 后清理 Redis 库存失败", voucher.getId(), e);
-                    }
+            public void afterCommit() {
+                try {
+                    activity.initialize(id);
+                } catch (RuntimeException e) {
+                    log.error("券 {} 已提交，初始化待核对或重试", id, e);
                 }
             }
         });
