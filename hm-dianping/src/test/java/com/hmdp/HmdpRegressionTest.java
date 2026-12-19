@@ -2,6 +2,7 @@ package com.hmdp;
 
 import com.hmdp.entity.Voucher;
 import com.hmdp.service.IVoucherService;
+import com.hmdp.service.IVoucherOrderService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -62,6 +63,7 @@ public final class HmdpRegressionTest {
     private final ObjectMapper json = new ObjectMapper();
     private final StringRedisTemplate redis;
     private final JdbcTemplate database;
+    private final SeckillOrderRegression orders;
     private final KafkaListenerEndpointRegistry listeners;
     private final IVoucherService vouchers;
     private final TransactionTemplate transaction;
@@ -73,6 +75,7 @@ public final class HmdpRegressionTest {
         this.project = project;
         redis = context.getBean(StringRedisTemplate.class);
         database = context.getBean(JdbcTemplate.class);
+        orders = new SeckillOrderRegression(database, context.getBean(IVoucherOrderService.class));
         listeners = context.getBeanProvider(KafkaListenerEndpointRegistry.class).getIfAvailable();
         vouchers = context.getBean(IVoucherService.class);
         transaction = new TransactionTemplate(context.getBean(PlatformTransactionManager.class));
@@ -101,6 +104,7 @@ public final class HmdpRegressionTest {
                 "--server.port=18081",
                 "--spring.datasource.url=jdbc:mysql://127.0.0.1:13307/hmdp?serverTimezone=UTC&useSSL=false&allowPublicKeyRetrieval=true",
                 "--spring.datasource.username=hmdp",
+                "--spring.datasource.hikari.connection-init-sql=SET SESSION innodb_lock_wait_timeout=2",
                 "--spring.datasource.password=regression-local-only",
                 "--spring.redis.host=127.0.0.1",
                 "--spring.redis.port=" + REDIS_PORT,
@@ -141,6 +145,10 @@ public final class HmdpRegressionTest {
         verify("new seckill voucher list and Redis stock initialization", this::newVoucher);
         verify("20 clients, 5 reservations and Redis duplicate rejection", this::seckill);
         verify("seckill reservations match MySQL orders and stock", this::seckillPersistence);
+        verify("T02 migration and historical orders", orders::migration);
+        verify("T02 replay, identity conflicts and termination", orders::replay);
+        verify("T02 concurrent single purchase and oversell protection", orders::competition);
+        verify("T02 rollback and lock timeout recovery", orders::rollback);
         verify("Redis interruption and recovery", this::redisRecovery);
         verify("MySQL interruption and recovery", this::mysqlRecovery);
         System.out.printf("REGRESSION TOTAL: %d passed, %d failed%n", passed, failed);
