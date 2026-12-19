@@ -1,0 +1,54 @@
+/.git-migration-backup/
+
+# Local credentials and overrides
+.env
+.env.*
+!.env.example
+/hm-dianping/config/application.yml
+/hm-dianping/config/application.yaml
+/hm-dianping/config/application-local.*
+/hm-dianping/src/main/resources/application-local.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+
+# Build, editor and runtime files
+target/
+.idea/
+.vscode/
+*.iml
+*.class
+*.log
+/hm-dianping/.cursor/
+/hmdp-nginx/logs/
+/hmdp-nginx/temp/
+Thumbs.db
+.DS_Store
+
+# Private learning materials
+/语雀博主源文档/
+
+# Nginx runtime artifacts
+/hmdp-nginx/nginx.exe
+*.pid
+*.pid.stale-*
+*.out
+*.err
+
+# Local database backups
+*.sql.bak
+*.sql.gz
+*.dump
+
+# Personal photos in the original demo data (local only)
+/hmdp-nginx/html/hmdp/imgs/blogs/1/2/f052df92-fc05-41a6-866e-d6da63b27645.jpg
+/hmdp-nginx/html/hmdp/imgs/blogs/11/4/fbfe0547-bd5d-454c-98c4-411e2e0dce65.jpg
+/hmdp-nginx/html/hmdp/imgs/blogs/12/9/aab78497-ec7a-46da-820a-0ee0bbe103a3.jpg
+/hmdp-nginx/html/hmdp/imgs/blogs/13/4/1bb3d189-a34a-4809-b062-323cda7d19a9.jpg
+/hmdp-nginx/html/hmdp/imgs/blogs/3/12/9b19dd28-1eb1-4b70-bdc2-95544eecfeb2.jpg
+/hmdp-nginx/html/hmdp/imgs/blogs/6/8/5593ee62-04e1-410a-b6a7-4c1d50d2aee2.jpg
+/hmdp-nginx/html/hmdp/imgs/blogs/blog1.jpg
+/hmdp-nginx/html/hmdp/imgs/icons/kkjtbcr.jpg
+/hmdp-nginx/html/hmdp/imgs/icons/user5-icon.png

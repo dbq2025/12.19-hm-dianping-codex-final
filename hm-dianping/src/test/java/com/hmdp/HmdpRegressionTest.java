@@ -1,0 +1,586 @@
+package com.hmdp;
+
+import com.hmdp.entity.Voucher;
+import com.hmdp.service.IVoucherService;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.redisson.Redisson;
+import org.redisson.config.Config;
+import org.springframework.beans.factory.support.AbstractBeanDefinition;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.client.ResourceAccessException;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import java.util.stream.LongStream;
+import java.util.stream.StreamSupport;
+
+import static com.hmdp.utils.RedisConstants.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+/** Entry point selected by regression/Test-Hmdp.ps1, with real HTTP and isolated dependencies. */
+public final class HmdpRegressionTest {
+    private static final String BASE_URL = "http://127.0.0.1:18081";
+    private static final int REDIS_PORT = 16379;
+    private static final String SHOP_CATEGORY = "/shop/of/type?typeId=1&current=1";
+    private static final String EMPTY_STOCK = "库存不足";
+
+    private final TestRestTemplate http = client(40000);
+    private final TestRestTemplate recoveryHttp = client(2000);
+    private final ObjectMapper json = new ObjectMapper();
+    private final StringRedisTemplate redis;
+    private final JdbcTemplate database;
+    private final IVoucherService vouchers;
+    private final TransactionTemplate transaction;
+    private final String project;
+    private int passed;
+    private int failed;
+
+    private HmdpRegressionTest(ConfigurableApplicationContext context, String project) {
+        this.project = project;
+        redis = context.getBean(StringRedisTemplate.class);
+        database = context.getBean(JdbcTemplate.class);
+        vouchers = context.getBean(IVoucherService.class);
+        transaction = new TransactionTemplate(context.getBean(PlatformTransactionManager.class));
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        String project = System.getenv("HMDP_REGRESSION_PROJECT");
+        String mode = System.getenv("HMDP_REGRESSION_MODE");
+        String runDirectory = System.getenv("HMDP_REGRESSION_RUN_DIR");
+        if (project == null || !project.matches("hmdp-regression-[0-9]{17}-[0-9]+")
+                || runDirectory == null || !("test".equals(mode) || "serve".equals(mode))) {
+            throw new IllegalStateException("Launch with regression/Test-Hmdp.ps1");
+        }
+
+        SpringApplication application = new SpringApplication(HmDianPingApplication.class);
+        application.addInitializers(context -> context.addBeanFactoryPostProcessor(factory -> {
+            AbstractBeanDefinition definition = (AbstractBeanDefinition) factory.getBeanDefinition("redissonClient");
+            definition.setInstanceSupplier(() -> {
+                Config config = new Config();
+                config.useSingleServer().setAddress("redis://127.0.0.1:" + REDIS_PORT);
+                return Redisson.create(config);
+            });
+        }));
+        ConfigurableApplicationContext context = application.run(
+                "--server.address=127.0.0.1",
+                "--server.port=18081",
+                "--spring.datasource.url=jdbc:mysql://127.0.0.1:13307/hmdp?serverTimezone=UTC&useSSL=false&allowPublicKeyRetrieval=true",
+                "--spring.datasource.username=hmdp",
+                "--spring.datasource.password=regression-local-only",
+                "--spring.redis.host=127.0.0.1",
+                "--spring.redis.port=" + REDIS_PORT,
+                "--spring.kafka.bootstrap-servers=127.0.0.1:19092",
+                "--logging.level.com.hmdp=INFO"
+        );
+        try (ConfigurableApplicationContext running = context) {
+            if ("serve".equals(mode)) {
+                Path stopSignal = Paths.get(runDirectory, "stop");
+                while (!Files.exists(stopSignal)) {
+                    Thread.sleep(250);
+                }
+            } else {
+                new HmdpRegressionTest(running, project).run();
+            }
+        }
+    }
+
+    private static TestRestTemplate client(int timeout) {
+        TestRestTemplate template = new TestRestTemplate();
+        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+        requestFactory.setConnectTimeout(2000);
+        requestFactory.setReadTimeout(timeout);
+        template.getRestTemplate().setRequestFactory(requestFactory);
+        return template;
+    }
+
+    private void run() {
+        verify("login, code expiry, token refresh and session isolation", this::loginAndSession);
+        verify("daily sign-in and streak", this::signIn);
+        verify("shop categories, search, cache hit and update invalidation", this::shopCache);
+        verify("nearby shops and pagination", this::nearbyShops);
+        verify("category sliding window limit and recovery", this::rateLimit);
+        verify("hot blogs, text publication, detail and likes", this::blogs);
+        verify("follow, common follows and unfollow", this::follows);
+        verify("feed cursor across equal timestamps", this::feed);
+        verify("active regular voucher in shop listing", this::regularVoucher);
+        verify("new seckill voucher list and Redis stock initialization", this::newVoucher);
+        verify("20 clients, 5 reservations and Redis duplicate rejection", this::seckill);
+        verify("Redis interruption and recovery", this::redisRecovery);
+        verify("MySQL interruption and recovery", this::mysqlRecovery);
+        System.out.printf("REGRESSION TOTAL: %d passed, %d failed%n", passed, failed);
+        if (failed > 0) {
+            throw new AssertionError("Regression failures: " + failed);
+        }
+    }
+
+    private void verify(String name, Scenario scenario) {
+        try {
+            scenario.run();
+            passed++;
+            System.out.println("REGRESSION PASS: " + name);
+        } catch (AssertionError | Exception failure) {
+            failed++;
+            System.out.println("REGRESSION FAIL: " + name);
+            failure.printStackTrace(System.out);
+        }
+    }
+
+    private void loginAndSession() throws InterruptedException {
+        assertEquals(401, request(HttpMethod.GET, "/user/me", null, null).getStatusCodeValue());
+        expectFailure(request(HttpMethod.POST, "/user/code?phone=invalid", null, null), "手机号格式错误");
+        String phone = phone(1);
+        String code = sendCode(phone);
+        expectFailure(request(HttpMethod.POST, "/user/login", null, loginBody(phone, "wrong")), "验证码错误");
+        redis.expire(LOGIN_CODE_KEY + phone, 80, TimeUnit.MILLISECONDS);
+        await(() -> !Boolean.TRUE.equals(redis.hasKey(LOGIN_CODE_KEY + phone)), 3);
+        expectFailure(request(HttpMethod.POST, "/user/login", null, loginBody(phone, code)), "验证码错误");
+
+        Account first = login(1);
+        Account second = login(2);
+        assertNotEquals(first.id, second.id);
+        assertFalse(first.token.equals(second.token), "Sessions must have distinct tokens");
+        String tokenKey = LOGIN_USER_KEY + first.token;
+        redis.expire(tokenKey, 25, TimeUnit.SECONDS);
+        assertEquals(first.id, get("/user/me", first).path("id").asLong());
+        assertTrue(redis.getExpire(tokenKey, TimeUnit.SECONDS) > 25, "Request should refresh token TTL");
+        assertEquals(second.id, get("/user/me", second).path("id").asLong());
+        redis.expire(tokenKey, 80, TimeUnit.MILLISECONDS);
+        await(() -> !Boolean.TRUE.equals(redis.hasKey(tokenKey)), 3);
+        assertEquals(401, request(HttpMethod.GET, "/user/me", first, null).getStatusCodeValue());
+        assertEquals(second.id, get("/user/me", second).path("id").asLong());
+    }
+
+    private void signIn() {
+        Account account = login(3);
+        LocalDate today = LocalDate.now();
+        assertEquals(0, get("/user/sign/count", account).asInt());
+        success(request(HttpMethod.POST, "/user/sign", account, null));
+        success(request(HttpMethod.POST, "/user/sign", account, null));
+        assertEquals(1, get("/user/sign/count", account).asInt());
+        String key = USER_SIGN_KEY + account.id + today.format(DateTimeFormatter.ofPattern(":yyyyMM"));
+        int previousDays = Math.min(today.getDayOfMonth() - 1, 2);
+        for (int day = 1; day <= previousDays; day++) {
+            redis.opsForValue().setBit(key, today.getDayOfMonth() - 1 - day, true);
+        }
+        assertEquals(1 + previousDays, get("/user/sign/count", account).asInt());
+    }
+
+    private void shopCache() {
+        assertEquals(10, get("/shop-type/list", null).size());
+        assertTrue(ids(get("/shop/of/name?name=103&current=1", null)).contains(1L));
+        String original = get("/shop/1", null).path("name").asText();
+        String key = CACHE_SHOP_KEY + 1;
+        assertTrue(redis.getExpire(key, TimeUnit.SECONDS) > 0);
+        database.update("UPDATE tb_shop SET name = ? WHERE id = ?", "Regression database value", 1);
+        try {
+            assertEquals(original, get("/shop/1", null).path("name").asText(), "The cached result should win");
+            success(request(HttpMethod.PUT, "/shop", null, json.createObjectNode().put("id", 1).put("name", "Regression updated shop")));
+            assertEquals("Regression updated shop", database.queryForObject("SELECT name FROM tb_shop WHERE id = 1", String.class));
+            assertEquals("Regression updated shop", get("/shop/1", null).path("name").asText());
+        } finally {
+            database.update("UPDATE tb_shop SET name = ? WHERE id = ?", original, 1);
+            redis.delete(key);
+        }
+        long missingShop = 999999L;
+        expectFailure(request(HttpMethod.GET, "/shop/" + missingShop, null, null), "店铺不存在");
+        assertEquals("", redis.opsForValue().get(CACHE_SHOP_KEY + missingShop));
+        assertTrue(redis.getExpire(CACHE_SHOP_KEY + missingShop, TimeUnit.SECONDS) > 0);
+        expectFailure(request(HttpMethod.GET, "/shop/" + missingShop, null, null), "店铺不存在");
+    }
+
+    private void nearbyShops() {
+        assertFalse(Boolean.TRUE.equals(redis.hasKey(SHOP_GEO_KEY + 1)), "Seed data contains no Redis GEO index");
+        JsonNode seeded = get(SHOP_CATEGORY + "&x=120.149993&y=30.334229", null);
+        assertTrue(seeded.isArray() && !seeded.isEmpty(), "Browser coordinates should return seed shops on cold start");
+        assertTrue(Boolean.TRUE.equals(redis.hasKey(SHOP_GEO_KEY + 1)));
+
+        int count = 8;
+        int category = 90001;
+        long firstId = 90001;
+        for (int index = 0; index < count; index++) {
+            long id = firstId + index;
+            double longitude = 120.16 + (index - 3) * .001;
+            double latitude = 30.27 + (index - 3) * .0008;
+            database.update("INSERT INTO tb_shop (id,name,type_id,images,address,x,y,sold,comments,score) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    id, "Regression GEO " + id, category, "", "Fixture address", longitude, latitude, 0, 0, 50);
+        }
+
+        String categoryQuery = "/shop/of/type?typeId=" + category;
+        String location = "&x=120.1601&y=30.2701";
+        JsonNode first = get(categoryQuery + "&current=1" + location, null);
+        JsonNode second = get(categoryQuery + "&current=2" + location, null);
+        assertTrue(first.isArray() && second.isArray());
+        assertFalse(first.isEmpty());
+        assertFalse(second.isEmpty());
+        List<Long> received = ids(first);
+        received.addAll(ids(second));
+        List<Long> expected = LongStream.range(firstId, firstId + count).boxed().collect(Collectors.toList());
+        assertEquals(expected, received.stream().sorted().collect(Collectors.toList()), "GEO pages should return every fixture once");
+        List<Double> distances = StreamSupport.stream(first.spliterator(), false)
+                .map(item -> item.path("distance").asDouble(Double.NaN)).collect(Collectors.toList());
+        second.forEach(item -> distances.add(item.path("distance").asDouble(Double.NaN)));
+        assertTrue(distances.stream().allMatch(distance -> Double.isFinite(distance) && distance >= 0));
+        assertEquals(distances.stream().sorted().collect(Collectors.toList()), distances, "Nearby shops should be ordered by distance across pages");
+        JsonNode distant = get(categoryQuery + "&x=121.5&y=31.2", null);
+        assertTrue(distant.isArray() && distant.isEmpty(), "An indexed category can have no shops near the requested coordinates");
+    }
+
+    private void rateLimit() throws InterruptedException {
+        Thread.sleep(5100); // The preceding GEO case uses the same method-level window.
+        for (int request = 0; request < 5; request++) {
+            assertTrue(get(SHOP_CATEGORY, null).isArray());
+        }
+        expectFailure(request(HttpMethod.GET, SHOP_CATEGORY, null, null), "查询次数过多");
+        Thread.sleep(5100);
+        assertTrue(get(SHOP_CATEGORY, null).isArray());
+    }
+
+    private void blogs() {
+        assertFalse(get("/blog/hot?current=1", null).isEmpty());
+        Account author = login(4);
+        Account reader = login(5);
+        long id = publish(author, "Regression text blog");
+        JsonNode detail = get("/blog/" + id, reader);
+        assertEquals("Regression text blog", detail.path("title").asText());
+        assertEquals(author.id, detail.path("userId").asLong());
+        int initialLikes = detail.path("liked").asInt();
+        success(request(HttpMethod.PUT, "/blog/like/" + id, reader, null));
+        assertEquals(initialLikes + 1, get("/blog/" + id, reader).path("liked").asInt());
+        assertTrue(ids(get("/blog/likes/" + id, reader)).contains(reader.id));
+        success(request(HttpMethod.PUT, "/blog/like/" + id, reader, null));
+        assertEquals(initialLikes, get("/blog/" + id, reader).path("liked").asInt());
+        assertFalse(ids(get("/blog/likes/" + id, reader)).contains(reader.id));
+    }
+
+    private void follows() {
+        Account first = login(6);
+        Account second = login(7);
+        Account target = login(8);
+        follow(first, target, true);
+        follow(second, target, true);
+        assertTrue(get("/follow/or/not/" + target.id, first).asBoolean());
+        assertTrue(ids(get("/follow/common/" + second.id, first)).contains(target.id));
+        follow(first, target, false);
+        assertFalse(get("/follow/or/not/" + target.id, first).asBoolean());
+        assertFalse(ids(get("/follow/common/" + second.id, first)).contains(target.id));
+    }
+
+    private void feed() {
+        Account reader = login(9);
+        Account author = login(10);
+        follow(reader, author, true);
+        String key = FEED_KEY + reader.id;
+        long score = System.currentTimeMillis();
+        List<Long> published = new ArrayList<>();
+        for (int index = 0; index < 8; index++) {
+            long id = publish(author, "Regression feed article " + index);
+            assertNotNull(redis.opsForZSet().score(key, Long.toString(id)), "Publish should push to follower feed");
+            redis.opsForZSet().add(key, Long.toString(id), index < 5 ? score : score - 1000);
+            published.add(id);
+        }
+        long minTime = Long.MAX_VALUE;
+        int offset = 0;
+        List<Long> received = new ArrayList<>();
+        for (int page = 0; page < 4; page++) {
+            JsonNode response = get("/blog/of/follow?lastId=" + minTime + "&offset=" + offset, reader);
+            List<Long> pageIds = ids(response.path("list"));
+            assertEquals(2, pageIds.size());
+            received.addAll(pageIds);
+            minTime = response.path("minTime").asLong();
+            offset = response.path("offset").asInt();
+        }
+        assertEquals(score - 1000, minTime);
+        assertEquals(3, offset, "A new timestamp resets the offset before counting its subsequent pages");
+        assertEquals(published, received.stream().sorted().collect(Collectors.toList()), "Each article must appear exactly once");
+        JsonNode exhausted = get("/blog/of/follow?lastId=" + minTime + "&offset=" + offset, reader);
+        assertTrue(exhausted.isMissingNode() || exhausted.isNull(), "The exhausted cursor must stay empty");
+    }
+
+    private void regularVoucher() {
+        assertEquals(Integer.valueOf(1), database.queryForObject("SELECT status FROM tb_voucher WHERE id = 1 AND shop_id = 1 AND type = 0", Integer.class));
+        database.update("INSERT INTO tb_voucher (id,shop_id,title,pay_value,actual_value,type,status) VALUES "
+                + "(90001,1,'Regression inactive voucher',100,200,0,2),(90002,1,'Regression expired voucher',100,200,1,3)");
+        List<Long> visible = ids(get("/voucher/list/1", null));
+        assertTrue(visible.contains(1L), "An active regular voucher should be visible to the shop page");
+        assertFalse(visible.contains(90001L));
+        assertFalse(visible.contains(90002L));
+    }
+
+    private void newVoucher() {
+        long id = addVoucher("Regression new seckill voucher");
+        assertTrue(ids(get("/voucher/list/1", null)).contains(id));
+        assertEquals(Integer.valueOf(5), database.queryForObject("SELECT stock FROM tb_seckill_voucher WHERE voucher_id = ?", Integer.class, id));
+        String redisStock = redis.opsForValue().get(SECKILL_STOCK_KEY + id);
+        Account account = login(11);
+        ResponseEntity<JsonNode> firstReservation = reserve(id, account);
+        assertAll(
+                () -> assertEquals("5", redisStock, "New voucher must initialize Redis stock"),
+                () -> success(firstReservation)
+        );
+        redis.delete(SECKILL_STOCK_KEY + id);
+        expectFailure(reserve(id, account), "秒杀库存暂不可用");
+        assertFalse(Boolean.TRUE.equals(redis.hasKey(SECKILL_STOCK_KEY + id)), "Missing stock must never be refilled from MySQL");
+        assertEquals(Long.valueOf(1), redis.opsForSet().size("seckill:order:" + id));
+
+        LocalDateTime now = LocalDateTime.now();
+        Voucher rollback = new Voucher().setShopId(1L).setTitle("Regression rolled back voucher")
+                .setType(1).setPayValue(100L).setActualValue(200L).setStock(5)
+                .setBeginTime(now.minusHours(1)).setEndTime(now.plusHours(1));
+        transaction.executeWithoutResult(status -> {
+            vouchers.addSeckillVoucher(rollback);
+            assertEquals("5", redis.opsForValue().get(SECKILL_STOCK_KEY + rollback.getId()));
+            status.setRollbackOnly();
+        });
+        assertNull(redis.opsForValue().get(SECKILL_STOCK_KEY + rollback.getId()));
+        assertEquals(Integer.valueOf(0), database.queryForObject("SELECT COUNT(*) FROM tb_voucher WHERE id = ?", Integer.class, rollback.getId()));
+        assertEquals(Integer.valueOf(0), database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher WHERE voucher_id = ?", Integer.class, rollback.getId()));
+    }
+
+    private void seckill() throws Exception {
+        long voucher = addVoucher("Regression concurrent reservations voucher");
+        long duplicates = addVoucher("Regression duplicate reservation voucher");
+        List<Callable<ResponseEntity<JsonNode>>> requests = new ArrayList<>();
+        for (int user = 20; user < 40; user++) {
+            Account account = login(user);
+            requests.add(() -> reserve(voucher, account));
+        }
+        // Warm the Kafka producer with an unrelated voucher and check the duplicate branch while stock remains.
+        Account sameUser = login(40);
+        success(reserve(duplicates, sameUser));
+        expectFailure(reserve(duplicates, sameUser), "重复下单");
+        assertEquals("4", redis.opsForValue().get(SECKILL_STOCK_KEY + duplicates));
+
+        ExecutorService workers = Executors.newFixedThreadPool(20);
+        List<Long> successfulReservations = new ArrayList<>();
+        try {
+            for (Future<ResponseEntity<JsonNode>> future : workers.invokeAll(requests, 20, TimeUnit.SECONDS)) {
+                ResponseEntity<JsonNode> response = future.get();
+                if (response.getBody() != null && response.getBody().path("success").asBoolean()) {
+                    successfulReservations.add(success(response).asLong());
+                } else {
+                    expectFailure(response, EMPTY_STOCK);
+                }
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+        assertEquals(5, successfulReservations.size());
+        assertEquals(5, successfulReservations.stream().distinct().count());
+        assertEquals("0", redis.opsForValue().get(SECKILL_STOCK_KEY + voucher));
+        assertEquals(Long.valueOf(5), redis.opsForSet().size("seckill:order:" + voucher));
+    }
+
+    private void redisRecovery() throws Exception {
+        assertEquals(1, get("/shop/1", null).path("id").asInt());
+        verifyRecovery("redis", "/shop/1", 5000, 15, this::voucherCreationWhileRedisIsDown);
+    }
+
+    private void voucherCreationWhileRedisIsDown() {
+        String title = "Regression creation without Redis";
+        Integer seckillRows = database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher", Integer.class);
+        assertOutageResponse("redis voucher creation", 5000,
+                () -> request(HttpMethod.POST, "/voucher/seckill", null, voucherBody(title)));
+        assertEquals(Integer.valueOf(0), database.queryForObject("SELECT COUNT(*) FROM tb_voucher WHERE title = ?", Integer.class, title));
+        assertEquals(seckillRows, database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher", Integer.class));
+    }
+
+    private void mysqlRecovery() throws Exception {
+        assertEquals(10, get("/shop-type/list", null).size());
+        verifyRecovery("mysql", "/shop-type/list", 38000, 30, () -> {});
+    }
+
+    private void verifyRecovery(String dependency, String path, int outageMilliseconds, int recoverySeconds, Scenario duringOutage) {
+        assertAll(
+                () -> interruptAndRestore(dependency, path, outageMilliseconds, duringOutage),
+                () -> {
+                    await(() -> isSuccessful(path), recoverySeconds);
+                    System.out.printf("REGRESSION RECOVERED: %s within %d seconds%n", dependency, recoverySeconds);
+                }
+        );
+    }
+
+    private void interruptAndRestore(String dependency, String path, int outageMilliseconds, Scenario duringOutage) throws Exception {
+        try {
+            docker("stop", dependency);
+            assertAll(
+                    () -> assertOutageResponse(dependency, outageMilliseconds, () -> request(HttpMethod.GET, path, null, null)),
+                    duringOutage::run
+            );
+        } finally {
+            docker("start", dependency);
+        }
+    }
+
+    private void assertOutageResponse(String scenario, int deadline, java.util.function.Supplier<ResponseEntity<JsonNode>> action) {
+        long start = System.nanoTime();
+        ResponseEntity<JsonNode> response;
+        try {
+            response = action.get();
+        } catch (ResourceAccessException failure) {
+            long milliseconds = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            fail(scenario + " did not return an HTTP response within the client deadline (" + milliseconds + " ms)", failure);
+            return;
+        }
+        long milliseconds = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        System.out.printf("REGRESSION OUTAGE: %s HTTP %d after %d ms%n", scenario, response.getStatusCodeValue(), milliseconds);
+        assertTrue(milliseconds < deadline, "Dependency failure should complete within " + deadline + " ms");
+        JsonNode body = response.getBody();
+        assertTrue(response.getStatusCode().is5xxServerError()
+                || (body != null && body.path("success").isBoolean() && !body.path("success").asBoolean()),
+                "Dependency outage must return an explicit failure");
+    }
+
+    private void docker(String action, String dependency) throws Exception {
+        ProcessBuilder command = new ProcessBuilder("docker", action, project + "-" + dependency + "-1");
+        Process process = command.inheritIO().start();
+        if (!process.waitFor(45, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            fail("Docker timed out: " + action + " " + dependency);
+        }
+        assertEquals(0, process.exitValue(), "Docker " + action + " " + dependency);
+    }
+
+    private boolean isSuccessful(String path) {
+        try {
+            ResponseEntity<JsonNode> response = recoveryHttp.getForEntity(BASE_URL + path, JsonNode.class);
+            return response.getStatusCode().is2xxSuccessful() && response.getBody() != null
+                    && response.getBody().path("success").asBoolean();
+        } catch (ResourceAccessException failure) {
+            return false;
+        }
+    }
+
+    private static void await(Condition condition, int seconds) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
+        while (System.nanoTime() < deadline) {
+            if (condition.met()) {
+                return;
+            }
+            Thread.sleep(200);
+        }
+        fail("Condition did not become true within " + seconds + " seconds");
+    }
+
+    private long addVoucher(String title) {
+        return success(request(HttpMethod.POST, "/voucher/seckill", null, voucherBody(title))).asLong();
+    }
+
+    private ObjectNode voucherBody(String title) {
+        LocalDateTime now = LocalDateTime.now();
+        return json.createObjectNode().put("shopId", 1).put("title", title).put("type", 1)
+                .put("payValue", 100).put("actualValue", 200).put("stock", 5)
+                .put("beginTime", now.minusHours(1).toString()).put("endTime", now.plusHours(1).toString());
+    }
+
+    private ResponseEntity<JsonNode> reserve(long id, Account account) {
+        return request(HttpMethod.POST, "/voucher-order/seckill/" + id, account, null);
+    }
+
+    private void follow(Account source, Account target, boolean enabled) {
+        success(request(HttpMethod.PUT, "/follow/" + target.id + "/" + enabled, source, null));
+    }
+
+    private long publish(Account author, String title) {
+        ObjectNode note = json.createObjectNode().put("shopId", 1).put("title", title).put("images", "").put("content", title);
+        return success(request(HttpMethod.POST, "/blog", author, note)).asLong();
+    }
+
+    private Account login(int number) {
+        String phone = phone(number);
+        String token = success(request(HttpMethod.POST, "/user/login", null, loginBody(phone, sendCode(phone)))).asText();
+        assertFalse(token.isEmpty(), "Login must return a token");
+        long id = get("/user/me", new Account(0, token)).path("id").asLong();
+        assertTrue(id > 0);
+        return new Account(id, token);
+    }
+
+    private String sendCode(String phone) {
+        success(request(HttpMethod.POST, "/user/code?phone=" + phone, null, null));
+        String code = redis.opsForValue().get(LOGIN_CODE_KEY + phone);
+        assertTrue(code != null && code.matches("[0-9]{6}"), "Isolated Redis must contain a six-digit test code");
+        return code;
+    }
+
+    private static String phone(int number) {
+        return String.format(java.util.Locale.ROOT, "13890000%03d", number);
+    }
+
+    private ObjectNode loginBody(String phone, String code) {
+        return json.createObjectNode().put("phone", phone).put("code", code);
+    }
+
+    private JsonNode get(String path, Account account) {
+        return success(request(HttpMethod.GET, path, account, null));
+    }
+
+    private ResponseEntity<JsonNode> request(HttpMethod method, String path, Account account, JsonNode body) {
+        HttpHeaders headers = new HttpHeaders();
+        if (account != null) {
+            headers.set("authorization", account.token);
+        }
+        return http.exchange(BASE_URL + path, method, new HttpEntity<>(body, headers), JsonNode.class);
+    }
+
+    private static JsonNode success(ResponseEntity<JsonNode> response) {
+        assertEquals(200, response.getStatusCodeValue());
+        JsonNode body = response.getBody();
+        assertNotNull(body);
+        assertTrue(body.path("success").asBoolean(), () -> body.path("errorMsg").asText());
+        return body.path("data");
+    }
+
+    private static void expectFailure(ResponseEntity<JsonNode> response, String message) {
+        assertEquals(200, response.getStatusCodeValue());
+        JsonNode body = response.getBody();
+        assertNotNull(body);
+        assertTrue(body.path("success").isBoolean() && !body.path("success").booleanValue());
+        assertTrue(body.path("errorMsg").asText().contains(message), () -> body.path("errorMsg").asText());
+    }
+
+    private static List<Long> ids(JsonNode array) {
+        return StreamSupport.stream(array.spliterator(), false).map(item -> item.path("id").asLong()).collect(Collectors.toList());
+    }
+
+    private interface Scenario {
+        void run() throws Exception;
+    }
+
+    private interface Condition {
+        boolean met();
+    }
+
+    private static final class Account {
+        private final long id;
+        private final String token;
+
+        private Account(long id, String token) {
+            this.id = id;
+            this.token = token;
+        }
+    }
+}
