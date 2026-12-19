@@ -18,6 +18,9 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.ResourceAccessException;
@@ -29,8 +32,13 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -54,6 +62,7 @@ public final class HmdpRegressionTest {
     private final ObjectMapper json = new ObjectMapper();
     private final StringRedisTemplate redis;
     private final JdbcTemplate database;
+    private final KafkaListenerEndpointRegistry listeners;
     private final IVoucherService vouchers;
     private final TransactionTemplate transaction;
     private final String project;
@@ -64,6 +73,7 @@ public final class HmdpRegressionTest {
         this.project = project;
         redis = context.getBean(StringRedisTemplate.class);
         database = context.getBean(JdbcTemplate.class);
+        listeners = context.getBeanProvider(KafkaListenerEndpointRegistry.class).getIfAvailable();
         vouchers = context.getBean(IVoucherService.class);
         transaction = new TransactionTemplate(context.getBean(PlatformTransactionManager.class));
     }
@@ -130,6 +140,7 @@ public final class HmdpRegressionTest {
         verify("active regular voucher in shop listing", this::regularVoucher);
         verify("new seckill voucher list and Redis stock initialization", this::newVoucher);
         verify("20 clients, 5 reservations and Redis duplicate rejection", this::seckill);
+        verify("seckill reservations match MySQL orders and stock", this::seckillPersistence);
         verify("Redis interruption and recovery", this::redisRecovery);
         verify("MySQL interruption and recovery", this::mysqlRecovery);
         System.out.printf("REGRESSION TOTAL: %d passed, %d failed%n", passed, failed);
@@ -393,6 +404,104 @@ public final class HmdpRegressionTest {
         assertEquals(5, successfulReservations.stream().distinct().count());
         assertEquals("0", redis.opsForValue().get(SECKILL_STOCK_KEY + voucher));
         assertEquals(Long.valueOf(5), redis.opsForSet().size("seckill:order:" + voucher));
+    }
+
+    private void seckillPersistence() throws Exception {
+        long voucher = addVoucher("Regression seckill persistence");
+        List<Account> accounts = new ArrayList<>();
+        List<Callable<ResponseEntity<JsonNode>>> requests = new ArrayList<>();
+        for (int user = 50; user < 70; user++) {
+            Account account = login(user);
+            accounts.add(account);
+            requests.add(() -> reserve(voucher, account));
+        }
+        assertEquals(20, accounts.stream().map(a -> a.id).distinct().count());
+
+        ExecutorService workers = Executors.newFixedThreadPool(20);
+        List<Future<ResponseEntity<JsonNode>>> results;
+        try {
+            results = workers.invokeAll(requests, 20, TimeUnit.SECONDS);
+        } finally {
+            workers.shutdownNow();
+        }
+        Map<Long, Long> accepted = new LinkedHashMap<>();
+        List<String> errors = new ArrayList<>();
+        int soldOut = 0;
+        // invokeAll returns futures in submission order, regardless of response timing.
+        for (int i = 0; i < results.size(); i++) {
+            Future<ResponseEntity<JsonNode>> result = results.get(i);
+            if (result.isCancelled()) {
+                errors.add("timeout");
+                continue;
+            }
+            try {
+                ResponseEntity<JsonNode> response = result.get();
+                JsonNode body = response.getBody();
+                if (response.getStatusCodeValue() != 200 || body == null) {
+                    errors.add("HTTP " + response.getStatusCodeValue());
+                } else if (body.path("success").asBoolean()) {
+                    long id = success(response).asLong();
+                    if (id <= 0 || accepted.put(id, accounts.get(i).id) != null) {
+                        errors.add("invalid or duplicate order " + id);
+                    }
+                } else if (body.path("success").isBoolean() && EMPTY_STOCK.equals(body.path("errorMsg").asText())) {
+                    soldOut++;
+                } else {
+                    errors.add("unexpected rejection");
+                }
+            } catch (ExecutionException failure) {
+                errors.add(failure.getCause().getClass().getSimpleName());
+            }
+        }
+        String stock = redis.opsForValue().get(SECKILL_STOCK_KEY + voucher);
+        Set<String> members = redis.opsForSet().members("seckill:order:" + voucher);
+        Set<String> users = accepted.values().stream().map(String::valueOf).collect(Collectors.toSet());
+        System.out.printf("T01 voucher=%d orderToUser=%s soldOut=%d errors=%s redisStock=%s members=%s%n",
+                voucher, accepted, soldOut, errors, stock, members);
+        assertTrue(errors.isEmpty(), errors.toString());
+        assertEquals(15, soldOut);
+        assertEquals(5, accepted.size());
+        assertEquals(5, users.size());
+        assertEquals("0", stock);
+        assertEquals(users, members);
+        System.out.println("T01 Spring Kafka listener IDs=" +
+                (listeners == null ? "registry unavailable" : listeners.getListenerContainerIds()));
+        assertPersisted(voucher, accepted);
+    }
+
+    private void assertPersisted(long voucher, Map<Long, Long> accepted) throws InterruptedException {
+        NamedParameterJdbcTemplate jdbc = new NamedParameterJdbcTemplate(database);
+        MapSqlParameterSource params = new MapSqlParameterSource("voucher", voucher)
+                .addValue("ids", accepted.keySet());
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (true) {
+            Set<Long> missing = new LinkedHashSet<>(accepted.keySet());
+            List<Long> extra = new ArrayList<>();
+            List<String> mismatches = new ArrayList<>();
+            List<Long> orders = jdbc.query(
+                    "SELECT id, user_id, voucher_id FROM tb_voucher_order WHERE voucher_id = :voucher OR id IN (:ids)",
+                    params, (row, index) -> {
+                        long id = row.getLong("id");
+                        long user = row.getLong("user_id");
+                        long actualVoucher = row.getLong("voucher_id");
+                        if (!missing.remove(id)) {
+                            extra.add(id);
+                        } else if (user != accepted.get(id) || actualVoucher != voucher) {
+                            mismatches.add(id + " user=" + user + " voucher=" + actualVoucher);
+                        }
+                        return id;
+                    });
+            Integer stock = database.queryForObject(
+                    "SELECT stock FROM tb_seckill_voucher WHERE voucher_id = ?", Integer.class, voucher);
+            boolean matched = missing.isEmpty() && extra.isEmpty() && mismatches.isEmpty() && Integer.valueOf(0).equals(stock);
+            if (matched || System.nanoTime() >= deadline) {
+                System.out.printf("T01 mysqlOrders=%s mysqlStock=%s missing=%s extra=%s mismatches=%s%n",
+                        orders, stock, missing, extra, mismatches);
+                assertTrue(matched, "MySQL orders or stock did not match reservations within 10 seconds");
+                return;
+            }
+            Thread.sleep(200);
+        }
     }
 
     private void redisRecovery() throws Exception {
