@@ -16,5 +16,18 @@ public interface IVoucherOrderService extends IService<VoucherOrder> {
 
     Result seckillVoucher(Long voucherId);
 
-    void createVoucherOrder(VoucherOrder voucherOrder);
+    Creation createVoucherOrder(VoucherOrder voucherOrder);
+
+    enum Creation { CREATED, REPLAY }
+
+    enum Rejection { INVALID_ACTIVITY, NO_STOCK, LIMIT_REACHED, CONFLICT, TERMINATED }
+
+    class OrderRejected extends RuntimeException {
+        public final Rejection reason;
+
+        public OrderRejected(Rejection reason, Long orderId) {
+            super(reason + " orderId=" + orderId);
+            this.reason = reason;
+        }
+    }
 }

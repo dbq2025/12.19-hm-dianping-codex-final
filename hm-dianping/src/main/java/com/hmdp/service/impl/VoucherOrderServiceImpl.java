@@ -4,15 +4,11 @@ import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.VoucherOrder;
 import com.hmdp.mapper.VoucherOrderMapper;
-import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.hmdp.utils.RedisIdWorker;
 import com.hmdp.utils.UserHolder;
-import lombok.extern.slf4j.Slf4j;
-import org.redisson.api.RLock;
-import org.redisson.api.RedissonClient;
 import org.springframework.core.io.ClassPathResource;
-import org.springframework.data.redis.connection.stream.*;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -29,16 +25,13 @@ import java.util.Collections;
  * @author 虎哥
  * @since 2021-12-22
  */
-@Slf4j
 @Service
 public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, VoucherOrder> implements IVoucherOrderService {
 
     @Resource
-    private ISeckillVoucherService seckillVoucherService;
+    private SeckillOrderTransaction orderTransaction;
     @Resource
     private RedisIdWorker redisIdWorker;
-    @Resource
-    private RedissonClient redissonClient;
     @Resource
     private StringRedisTemplate stringRedisTemplate;
     @Resource
@@ -85,36 +78,19 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         return Result.ok(orderId);
     }
 
-    public void createVoucherOrder(VoucherOrder voucherOrder) {
-        Long userId = voucherOrder.getUserId();
-        Long voucherId = voucherOrder.getVoucherId();
-        // 创建锁对象
-        RLock redisLock = redissonClient.getLock("lock:order:" + userId);
-        // 尝试获取锁
-        boolean isLock = redisLock.tryLock();
-        // 判断
-        if (!isLock) {
-            // 获取锁失败，直接返回失败或者重试
-            log.error("不允许重复下单！");
-            return;
-        }
-
+    @Override
+    public Creation createVoucherOrder(VoucherOrder order) {
         try {
-            // 6.扣减库存
-            boolean success = seckillVoucherService.update()
-                    .setSql("stock = stock - 1") // set stock = stock - 1
-                    .eq("voucher_id", voucherId).gt("stock", 0) // where id = ? and stock > 0
-                    .update();
-            if (!success) {
-                // 扣减失败
-                log.error("库存不足！");
-                return;
+            return orderTransaction.create(order);
+        } catch (DuplicateKeyException duplicate) {
+            // The losing transaction is rolled back. Read the winner from a fresh snapshot.
+            if (orderTransaction.alreadyCreated(order)) {
+                return Creation.REPLAY;
             }
-            // 7.创建订单
-            save(voucherOrder);
-        } finally {
-            // 释放锁
-            redisLock.unlock();
+            if (orderTransaction.hasQualification(order)) {
+                throw new OrderRejected(Rejection.LIMIT_REACHED, order.getId());
+            }
+            throw duplicate;
         }
     }
 }
