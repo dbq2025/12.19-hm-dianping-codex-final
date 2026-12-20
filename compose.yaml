@@ -16,6 +16,7 @@ services:
       - ./hm-dianping/src/main/resources/db/t07-migrate.sql:/docker-entrypoint-initdb.d/07-t07.sql:ro
       - ./hm-dianping/src/main/resources/db/t08-migrate.sql:/docker-entrypoint-initdb.d/08-t08.sql:ro
       - ./hm-dianping/src/main/resources/db/t09-migrate.sql:/docker-entrypoint-initdb.d/09-t09.sql:ro
+      - ./hm-dianping/src/main/resources/db/t10-migrate.sql:/docker-entrypoint-initdb.d/10-t10.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql -h 127.0.0.1 -u \"$$MYSQL_USER\" -D \"$$MYSQL_DATABASE\" -e 'SELECT 1 FROM tb_shop_type LIMIT 1'"]
       interval: 5s

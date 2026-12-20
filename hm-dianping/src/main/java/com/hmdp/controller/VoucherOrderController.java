@@ -41,11 +41,28 @@ public class VoucherOrderController {
     @Resource
     private com.hmdp.service.impl.OrderLifecycle lifecycle;
 
-    @PostMapping("{orderId}/{action:pay|cancel}")
+    @Resource
+    private com.hmdp.service.impl.CouponService coupons;
+
+    @Resource
+    private com.hmdp.service.impl.OrderRefunds refunds;
+
+    @GetMapping("usable")
+    public Result usable(@RequestParam(value="before",required=false) Long before,HttpServletResponse response) {
+        response.setHeader("Cache-Control","no-store");
+        if (before!=null && before<=0) return Result.fail("分页参数无效");
+        return query.usable(UserHolder.getUser().getId(),before);
+    }
+
+    @PostMapping("{orderId}/{action:pay|cancel|code|refund}")
     public Result change(@PathVariable("orderId") long id, @PathVariable("action") String action,
-                         javax.servlet.http.HttpServletRequest request,
+                         javax.servlet.http.HttpServletRequest request,HttpServletResponse response,
                          @org.springframework.web.bind.annotation.RequestBody(required=false) byte[] body) {
         if (request.getQueryString()!=null || (body!=null && body.length>0)) return Result.fail("操作参数错误");
+        response.setHeader("Cache-Control","no-store");
+        long user=UserHolder.getUser().getId();
+        if ("code".equals(action)) return coupons.issue(id,user);
+        if ("refund".equals(action)) return refunds.apply(id,user);
         return lifecycle.act(id,UserHolder.getUser().getId(),"pay".equals(action));
     }
 

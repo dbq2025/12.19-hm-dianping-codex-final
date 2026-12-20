@@ -17,7 +17,11 @@ small{display:block;color:#746359} [v-cloak]{display:none}
 <a href="info.html">‹ 个人主页</a><h1>门店发券</h1>
 <p role="status">{{message}}</p>
 <template v-if="shop">
-<select v-model="shop" @change="load(1)" :disabled="busy"><option v-for="s of shops" :value="s.id">{{s.name}}</option></select>
+<select v-model="shop" @change="code=message='';load(1)" :disabled="busy"><option v-for="s of shops" :value="s.id">{{s.name}}</option></select>
+<section>
+<label>到店核销<input id="redeemCode" autocomplete="off" maxlength="22" v-model.trim="code" placeholder="粘贴顾客出示的核销码"></label>
+<button id="redeem" :disabled="busy || !code" @click="redeem">确认核销</button>
+</section>
 <form @submit.prevent="publish">
 <label>券种<select v-model.number="type"><option value="0">普通券 · 不限量</option><option value="1">限时秒杀</option></select></label>
 <label>标题<input required maxlength="255" v-model.trim="title" placeholder="例如 双人午餐代金券"></label>
@@ -45,8 +49,10 @@ function cents(s){
 }
 new Vue({
   el:"#app",
-  data:{shops:[],shop:null,rows:[],page:1,message:"",busy:false,type:0,title:"",price:"",face:"",stock:5,begin:"",end:"",version:0},
+  data:{code:"",shops:[],shop:null,rows:[],page:1,message:"",busy:false,type:0,title:"",price:"",face:"",stock:5,begin:"",end:"",version:0},
   async created(){
+    window.addEventListener("pagehide",()=>{this.code="";});
+    window.addEventListener("pageshow",e=>{if(e.persisted) location.reload();});
     try{
       this.shops=(await axios.get("/merchant/shops")).data;
       if(!this.shops.length) return this.message="当前账号未绑定门店";
@@ -55,6 +61,19 @@ new Vue({
     }catch(e){this.message=String(e)}
   },
   methods:{
+    async redeem(){
+      if(this.busy || !this.code) return;
+      if(token!==sessionStorage.getItem("token")) return location.reload();
+      this.busy=true;
+      this.message="";
+      try {
+        await axios.post("/merchant/shops/"+this.shop+"/redeem",{code:this.code});
+        this.message="核销成功";
+        this.code="";
+      } catch(e){
+        this.message=typeof e==="string"?e:"响应未确认，请用原码重试";
+      } finally {this.busy=false;}
+    },
     async load(page){
       const version=++this.version;
       this.rows=[];

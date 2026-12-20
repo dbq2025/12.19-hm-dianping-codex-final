@@ -24,14 +24,28 @@
     <a :href="id ? 'orders.html' : 'info.html'">‹ {{ id ? '我的订单' : '个人主页' }}</a>
     <button @click="load()" :disabled="busy">刷新</button>
   </nav>
-  <h1>{{ id ? '订单详情' : '我的订单' }}</h1>
+  <h1>{{ id ? '订单详情' : usable ? '可用券' : '我的订单' }}</h1>
+  <a v-if="!id" :href="usable?'orders.html':'orders.html?usable=1'">{{usable?'全部订单':'查看可用券'}} ›</a>
   <p v-if="notice" role="status">{{notice}}</p>
   <article v-for="item in items" :key="item.orderId">
     <div class="row"><b>{{item.type===0?"普通券":"秒杀券"}} #{{item.voucherId}}</b><strong>{{labels[item.status]}}</strong></div>
     <p v-if="item.payValue!=null || item.type===0">成交价 {{item.payValue==null?"未记录":"¥"+(item.payValue/100).toFixed(2)}}</p>
+    <p v-if="item.title">{{item.shop}} · {{item.title}}</p>
+    <p v-if="item.refundable">使用截止 {{date(item.validUntil)}} {{item.redeemable?'':'（已过期）'}}</p>
+    <p v-if="item.usedAt">核销时间 {{date(item.usedAt)}}</p>
     <p>订单号 {{item.orderId}}</p>
     <a v-if="!id" :href="'orders.html?id=' + item.orderId">查看详情 ›</a>
     <template v-else>
+      <div class="row" v-if="item.refundable">
+        <button id="issue" v-if="item.redeemable" :disabled="busy" @click="issue">{{code?'重新生成':'出示核销码'}}</button>
+        <button id="refund" :disabled="busy" @click="act('refund')">申请模拟退款</button>
+      </div>
+      <section v-if="code">
+        <p>仅向本店店员出示，{{seconds}} 秒后失效</p>
+        <p><strong id="coupon">{{code}}</strong></p>
+      </section>
+      <p v-if="item.refundState==='REVIEW'">退款待核查，请联系商户</p>
+      <p v-if="item.refundState==='PENDING'">正在模拟退款，失败后自动重试</p>
       <p v-if="tips[item.status]">{{tips[item.status]}}</p>
       <p v-if="item.reconciliation">{{reconcile[item.reconciliation]}}</p>
       <p v-if="!item.deadline && ['UNPAID','PAID','CANCELLED','USED','REFUNDED','REFUNDING'].includes(item.status)">历史订单仅供查看</p>
@@ -59,11 +73,12 @@
   let timer, generation = 0;
   new Vue({
     el:"#app",
-    data:{id, labels, tips, left:0, reconcile:{REVIEW:"支付待核查",REFUND_PENDING:"迟到扣款核对中",REFUNDED:"重复或迟到扣款已模拟退回"}, items:[], next:null, busy:false, notice:""},
+    data:{id, usable:util.getUrlParam("usable")==="1",code:"",seconds:0, labels, tips, left:0, reconcile:{REVIEW:"支付待核查",REFUND_PENDING:"迟到扣款核对中",REFUNDED:"重复或迟到扣款已模拟退回"}, items:[], next:null, busy:false, notice:""},
     created() {
       window.addEventListener("pagehide", () => {
         clearTimeout(timer);
         generation++;
+        this.code = "";
         this.items = [];
         this.notice = "";
       });
@@ -77,8 +92,37 @@
       this.load();
     },
     methods:{
+      date(t) {return new Date(t*1000).toLocaleString("zh-CN");},
+      async issue() {
+        if (this.busy) return;
+        if (token !== sessionStorage.getItem("token")) return location.reload();
+        const current=++generation;
+        this.busy=true;
+        this.code=this.notice="";
+        clearTimeout(timer);
+        try {
+          const {data}=await axios.post("/voucher-order/"+id+"/code");
+          if (current!==generation) return;
+          if (token !== sessionStorage.getItem("token")) return location.reload();
+          this.code=data.code;
+          const end=Date.now()+1000*(data.expiresAt-data.serverNow);
+          const tick=()=>{
+            if (token !== sessionStorage.getItem("token")) return location.reload();
+            this.seconds=Math.max(0,Math.ceil((end-Date.now())/1000));
+            if(this.seconds) timer=setTimeout(tick,500);
+            else this.load();
+          };
+          tick();
+        } catch(e) {
+          await this.load();
+          this.notice=typeof e==="string"?e:"未收到核销码，请重新生成";
+        } finally {this.busy=false;}
+      },
       async act(action) {
-        if (this.busy || !this.left) return;
+        if (this.busy || (action!=="refund" && !this.left)) return;
+        if (action==="refund" && !confirm("确认全额模拟退款？提交后不能核销，秒杀资格不恢复。")) return;
+        this.code="";
+        clearTimeout(timer);
         if (token !== sessionStorage.getItem("token")) return location.reload();
         if (action==="cancel" && !confirm("确认取消？秒杀券取消后本场不能重购。")) return;
         this.busy = true;
@@ -91,10 +135,11 @@
       async load(before, attempt = 1) {
         clearTimeout(timer);
         if (token !== sessionStorage.getItem("token")) return location.reload();
+        this.code="";
         const current = ++generation;
         this.busy = true;
         try {
-          const path = id || ("mine" + (before ? "?before=" + before : ""));
+          const path = id || ((this.usable?"usable":"mine") + (before ? "?before=" + before : ""));
           const {data} = await axios.get("/voucher-order/" + path);
           if (current !== generation) return;
           if (token !== sessionStorage.getItem("token")) return location.reload();
@@ -111,6 +156,8 @@
             timer = setTimeout(tick,500);
           }
           this.notice = this.items.length ? "" : "暂无订单";
+          if (id && data.refundState==="PENDING" && attempt<10)
+            timer=setTimeout(()=>this.load(null,attempt+1),2000);
           if (id && data.status === "PROCESSING") {
             if (attempt < 10) timer = setTimeout(() => this.load(null, attempt + 1), 2000);
             else this.notice = "仍在处理，请稍后到我的订单查看";

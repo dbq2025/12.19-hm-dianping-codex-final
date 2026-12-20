@@ -1,5 +1,7 @@
 package com.hmdp;
 
+import com.hmdp.service.impl.OrderRefunds;
+
 import com.hmdp.entity.Voucher;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
@@ -228,6 +230,7 @@ public final class HmdpRegressionTest {
         verify("T03 migration", this::migrateActivity);
         verify("T07 merchant scope", this::merchantScope);
         verify("T09 migration",this::migration09);
+        verify("T10 migration",this::migration10);
         verify("T08 migration", this::migration08);
         verify("T08 cache and availability", this::cache08);
         verify("T08 rollback and off shelf", this::race08);
@@ -250,6 +253,10 @@ public final class HmdpRegressionTest {
         verify("T09 deadline and mock notifications",this::time09);
         verify("T09 stock return and crash",this::returns09);
         verify("T09 paged expiration and restart",this::pages09);
+        verify("T10 permissions and validity",this::permissions10);
+        verify("T10 concurrent refund and redemption",this::race10);
+        verify("T10 retry and restart",this::recovery10);
+        verify("T10 expiry while locked",this::wait10);
         verify("T04 sends, pause, duplicate and replay", this::sendAndPause);
         if ("1".equals(System.getenv("HMDP_BROWSER_TEST"))) {
             verify("T06 browser A5 and T07 session and upload", this::browserOrders);
@@ -782,6 +789,239 @@ public final class HmdpRegressionTest {
         assertEquals(0,num("SELECT COUNT(*) FROM tb_order_return WHERE order_id BETWEEN 890001 AND 890205"));
     }
 
+    private void migration10() throws Exception {
+        String sql=new String(Files.readAllBytes(new ClassPathResource("db/t10-migrate.sql").getFile().toPath()),"UTF-8")
+                .replace("tb_order_redemption","trial10_code").replace("tb_order_refund","trial10_refund");
+        Runnable migrate=()->transaction.executeWithoutResult(tx->{
+            for(String part:sql.split(";")) if(!part.trim().isEmpty()) database.execute(part);
+        });
+        migrate.run();
+        database.update("INSERT INTO trial10_refund VALUES(1,UUID(),'trial',99,'PENDING',0,NOW(),NULL)");
+        migrate.run();
+        assertEquals(1,num("SELECT COUNT(*) FROM trial10_refund WHERE amount=99"));
+        assertEquals(2,num("SELECT COUNT(*) FROM trial09 WHERE id=status"));
+        database.execute("ALTER TABLE trial10_code DROP INDEX uk_digest");
+        assertThrows(org.springframework.dao.DataAccessException.class,migrate::run);
+        database.execute("ALTER TABLE trial10_code ADD UNIQUE KEY uk_digest(digest)");
+        database.execute("ALTER TABLE trial10_refund MODIFY amount INT");
+        assertThrows(org.springframework.dao.DataAccessException.class,migrate::run);
+    }
+
+    private String code10(long id,Account a) {
+        JsonNode result=success(request(HttpMethod.POST,"/voucher-order/"+id+"/code",a,null));
+        assertEquals(300,result.path("expiresAt").asLong()-result.path("serverNow").asLong(),1);
+        return result.get("code").asText();
+    }
+
+    private ResponseEntity<JsonNode> redeem10(Account a,int shop,String code) {
+        return request(HttpMethod.POST,"/merchant/shops/"+shop+"/redeem",a,json.createObjectNode().put("code",code));
+    }
+
+    private long paid10(Account a) {
+        long id=ordinary09(a);
+        assertTrue(change09(id,a,"pay"));
+        return id;
+    }
+
+    private void permissions10() throws Exception {
+        Account a=login(281),b=login(282);
+        long id=paid10(a);
+        String path="/voucher-order/"+id;
+        String code=code10(id,a);
+        assertEquals(401,request(HttpMethod.GET,"/voucher-order/usable",null,null).getStatusCodeValue());
+        assertEquals(401,request(HttpMethod.POST,path+"/refund",null,null).getStatusCodeValue());
+        success(request(HttpMethod.POST,"/user/logout",b,null));
+        assertEquals(401,redeem10(b,1,code).getStatusCodeValue());
+        b=login(282);
+        assertEquals(401,redeem10(null,1,code).getStatusCodeValue());
+        assertEquals(403,redeem10(b,1,code).getStatusCodeValue());
+        assertEquals(403,redeem10(secondMerchant,1,code).getStatusCodeValue());
+        database.update("INSERT INTO tb_shop_merchant VALUES (?,2)",secondMerchant.id);
+        try {expectFailure(redeem10(secondMerchant,2,code),"门店");}
+        finally {database.update("DELETE FROM tb_shop_merchant WHERE user_id=?",secondMerchant.id);}
+        assertEquals(403,redeem10(secondMerchant,2,code).getStatusCodeValue());
+        assertEquals(0,get("/voucher-order/usable",b).get("items").size());
+        assertFalse(change09(id,b,"code"));
+        assertFalse(change09(id,b,"refund"));
+        expectFailure(request(HttpMethod.POST,path+"/refund",a,json.createObjectNode().put("amount",1)),"参数");
+        success(request(HttpMethod.POST,"/user/logout",b,null));
+        assertEquals(401,request(HttpMethod.POST,path+"/code",b,null).getStatusCodeValue());
+        expectFailure(redeem10(merchant,1,"forged"),"无效");
+        database.update("UPDATE tb_order_redemption SET expires_at=NOW() WHERE order_id=?",id);
+        expectFailure(redeem10(merchant,1,code),"过期");
+        String fresh=code10(id,a);
+        assertFalse(get(path,a).toString().contains(fresh));
+        assertEquals(1,num("SELECT COUNT(*) FROM tb_order_redemption WHERE order_id=? AND LENGTH(digest)=32",id));
+        expectFailure(redeem10(merchant,1,code),"无效");
+        database.execute("ALTER TABLE tb_order_redemption ADD CONSTRAINT block10 CHECK(operator_id IS NULL)");
+        try {
+            assertFalse(redeem10(merchant,1,fresh).getBody().path("success").asBoolean());
+            assertEquals(2,num("SELECT status+0 FROM tb_voucher_order WHERE id=? AND use_time IS NULL",id));
+        } finally {database.execute("ALTER TABLE tb_order_redemption DROP CHECK block10");}
+        success(redeem10(merchant,1,fresh));
+        expectFailure(redeem10(merchant,1,fresh),"已核销");
+        assertFalse(change09(id,a,"refund"));
+        assertTrue(get(path,a).path("usedAt").asLong()>0);
+        long old=paid10(a);
+        database.update("UPDATE tb_voucher_order SET pay_deadline=NULL WHERE id=?",old);
+        assertFalse(change09(old,a,"code"));
+        assertFalse(change09(old,a,"refund"));
+        long conflict=paid10(a);
+        database.update("INSERT INTO tb_mock_payment(flow_id,order_id,amount,state) VALUES('extra10',?,1990,'PAID')",conflict);
+        assertFalse(change09(conflict,a,"code"));
+        assertFalse(change09(conflict,a,"refund"));
+        long due=paid10(a);
+        String expired=code10(due,a);
+        database.update("UPDATE tb_voucher_order SET pay_time=NOW()-INTERVAL 30 DAY WHERE id=?",due);
+        expectFailure(redeem10(merchant,1,expired),"过期");
+        assertFalse(change09(due,a,"code"));
+        assertTrue(change09(due,a,"refund"));
+        due10(context.getBean(OrderRefunds.class),due);
+        jobs09().processRefunds();
+        long v=success(request(HttpMethod.POST,"/voucher",merchant,normal(1,"T10 page"))).asLong();
+        for(int n=0;n<21;n++) {
+            ObjectNode body=json.createObjectNode().put("requestId",java.util.UUID.randomUUID().toString());
+            String url="/voucher-order/regular/"+v;
+            long order=success(request(HttpMethod.POST,url,a,body)).asLong();
+            assertEquals(order,success(request(HttpMethod.POST,url,a,body)).asLong());
+            assertTrue(change09(order,a,"pay"));
+        }
+        success(request(HttpMethod.PUT,"/merchant/vouchers/"+v+"/off-shelf",merchant,null));
+        JsonNode page=get("/voucher-order/usable",a);
+        assertEquals(20,page.get("items").size());
+        JsonNode last=get("/voucher-order/usable?before="+page.get("next").asText(),a).get("items");
+        assertEquals(1,last.size());
+        assertEquals(21,num("SELECT COUNT(*) FROM tb_voucher_order WHERE voucher_id=? AND status=2",v));
+        assertEquals(0,num("SELECT COUNT(*) FROM tb_seckill_voucher WHERE voucher_id=?",v));
+        assertFalse(redis.hasKey(SECKILL_STOCK_KEY+v));
+        assertTrue(last.get(0).get("redeemable").asBoolean());
+        code10(last.get(0).get("orderId").asLong(),a);
+    }
+
+    private void race10() throws Exception {
+        Account a=login(283);
+        ExecutorService pool=Executors.newFixedThreadPool(20);
+        try {
+            for(boolean flash:new boolean[]{false,true}) for(int mode=0;mode<3;mode++) {
+                long v=flash?addVoucher("T10 race"):0;
+                long id=flash?sale09(a,v):ordinary09(a);
+                assertTrue(change09(id,a,"pay"));
+                if(flash) {
+                    database.update("UPDATE tb_seckill_voucher SET end_time=NOW() WHERE voucher_id=?",v);
+                    activity.close(v);
+                }
+                String code=code10(id,a);
+                java.util.concurrent.CountDownLatch gate=new java.util.concurrent.CountDownLatch(1);
+                List<Future<Boolean>> tasks=new ArrayList<>();
+                for(int k=0;k<20;k++) {
+                    boolean use=mode==0 || mode==2 && k%2==0;
+                    tasks.add(pool.submit(()->{
+                        gate.await();
+                        return use?redeem10(merchant,1,code).getBody().path("success").asBoolean():change09(id,a,"refund");
+                    }));
+                }
+                gate.countDown();
+                int wins=0;
+                for(Future<Boolean> task:tasks) if(task.get()) wins++;
+                int state=num("SELECT status+0 FROM tb_voucher_order WHERE id=?",id);
+                assertTrue(mode==0?state==3:mode==1?state==5:state==3 || state==5);
+                assertEquals(state==3?1:mode==1?20:10,wins);
+                if(state==5) {
+                    expectFailure(redeem10(merchant,1,code),"退款");
+                    await(()->num("SELECT COUNT(*) FROM tb_order_refund WHERE order_id=? AND next_try<=NOW()",id)==1,5);
+                }
+                jobs09().processRefunds();
+                assertEquals(state==3?1:0,num("SELECT COUNT(*) FROM tb_order_redemption WHERE order_id=? AND operator_id=?",id,merchant.id));
+                assertEquals(state==3?0:1,num("SELECT COUNT(*) FROM tb_order_refund WHERE order_id=? AND state='SUCCESS'",id));
+                assertEquals(1,num("SELECT COUNT(*) FROM tb_voucher_order WHERE id=? AND status=? AND (use_time IS NOT NULL)=? AND (refund_time IS NOT NULL)=?",
+                        id,state==3?3:6,state==3,state==5));
+                assertEquals(0,num("SELECT COUNT(*) FROM tb_order_return WHERE order_id=?",id));
+                if(flash) {
+                    assertEquals(4,num("SELECT stock FROM tb_seckill_voucher WHERE voucher_id=?",v));
+                    assertEquals("4",redis.opsForValue().get(SECKILL_STOCK_KEY+v));
+                    assertEquals(""+id,redis.opsForHash().get("seckill:buyers:"+v,""+a.id));
+                }
+            }
+        } finally {pool.shutdownNow();}
+    }
+
+    private OrderRefunds.Receipt due10(OrderRefunds refunds,long id) throws InterruptedException {
+        assertEquals(1,num("SELECT COUNT(*) FROM tb_order_refund WHERE order_id=? AND state='PENDING'",id));
+        await(()->refunds.due().stream().anyMatch(r->r.getOrder()==id),5);
+        return refunds.due().stream().filter(r->r.getOrder()==id).findFirst().orElseThrow(AssertionError::new);
+    }
+
+    private void recovery10() throws Exception {
+        Account a=login(284);
+        OrderRefunds refunds=context.getBean(OrderRefunds.class);
+        long id=paid10(a);
+        String path="/voucher-order/"+id+"/refund";
+        database.execute("ALTER TABLE tb_order_refund ADD CONSTRAINT block10refund CHECK(order_id<>"+id+")");
+        try {
+            assertFalse(change09(id,a,"refund"));
+            assertEquals(2,num("SELECT status+0 FROM tb_voucher_order WHERE id=?",id));
+        } finally {database.execute("ALTER TABLE tb_order_refund DROP CHECK block10refund");}
+        JsonNode result=success(request(HttpMethod.POST,path,a,null));
+        OrderRefunds.Receipt receipt=due10(refunds,id);
+        assertEquals(result.get("requestId").asText(),receipt.getRequest());
+        database.execute("ALTER TABLE tb_order_refund ADD CONSTRAINT block10success CHECK(order_id<>"+id+" OR state<>'SUCCESS')");
+        try {
+            jobs09().processRefunds();
+            assertEquals(5,num("SELECT status+0 FROM tb_voucher_order WHERE id=? AND refund_time IS NULL",id));
+        } finally {database.execute("ALTER TABLE tb_order_refund DROP CHECK block10success");}
+        assertEquals(1,num("SELECT attempts FROM tb_order_refund WHERE order_id=? AND state='PENDING'",id));
+        for(int n=1;n<8;n++) {
+            database.update("UPDATE tb_order_refund SET next_try=NOW()-INTERVAL 1 SECOND WHERE order_id=?",id);
+            refunds.complete(receipt,false);
+            assertEquals(1,num("SELECT COUNT(*) FROM tb_order_refund WHERE order_id=? AND attempts=? "+
+                    "AND TIMESTAMPDIFF(SECOND,NOW(),next_try) BETWEEN ? AND ?",id,n+1,(1<<n)-1,(1<<n)+1));
+        }
+        assertEquals(8,num("SELECT attempts FROM tb_order_refund WHERE order_id=? AND state='REVIEW'",id));
+        assertTrue(refunds.retryReviewed(id));
+        assertFalse(refunds.retryReviewed(id));
+        Process worker=worker09("scan09","0");
+        try {
+            await(()->num("SELECT status+0 FROM tb_voucher_order WHERE id=?",id)==6 || !worker.isAlive(),60);
+            assertEquals(6,num("SELECT status+0 FROM tb_voucher_order WHERE id=?",id));
+        } finally {worker.destroyForcibly();assertTrue(worker.waitFor(10,TimeUnit.SECONDS));}
+        String time="SELECT UNIX_TIMESTAMP(refund_time) FROM tb_voucher_order WHERE id=?";
+        int at=num(time,id);
+        refunds.complete(receipt,true);
+        refunds.complete(receipt,false);
+        assertEquals(at,num(time,id));
+        assertEquals(receipt.getRequest(),success(request(HttpMethod.POST,path,a,null)).get("requestId").asText());
+        assertEquals(1,num("SELECT attempts FROM tb_order_refund WHERE order_id=? AND state='SUCCESS'",id));
+        assertEquals(1,num("SELECT COUNT(*) FROM tb_order_refund WHERE order_id=? AND amount=1990 AND flow_id=CONCAT('mock-',order_id)",id));
+        long wrong=paid10(a);
+        assertTrue(change09(wrong,a,"refund"));
+        OrderRefunds.Receipt original=due10(refunds,wrong);
+        refunds.complete(new OrderRefunds.Receipt(wrong,original.getRequest(),original.getFlow(),1),true);
+        assertFalse(refunds.retryReviewed(wrong));
+        assertEquals(5,num("SELECT status+0 FROM tb_voucher_order WHERE id=?",wrong));
+        assertEquals("REVIEW",get("/voucher-order/"+wrong,a).get("refundState").asText());
+    }
+
+    private void wait10() throws Exception {
+        Account a=login(285);
+        long id=paid10(a);
+        String code=code10(id,a);
+        ExecutorService pool=Executors.newSingleThreadExecutor();
+        try {
+            Future<ResponseEntity<JsonNode>> result=transaction.execute(tx->{
+                database.update("UPDATE tb_voucher_order SET pay_time=NOW()-INTERVAL 30 DAY+INTERVAL 1 SECOND WHERE id=?",id);
+                Future<ResponseEntity<JsonNode>> pending=pool.submit(()->redeem10(merchant,1,code));
+                try {
+                    await(()->num("SELECT COUNT(*) FROM information_schema.processlist WHERE id<>CONNECTION_ID() "+
+                            "AND info LIKE 'SELECT status FROM tb_voucher_order WHERE id=%FOR UPDATE%'")>0,2);
+                    await(()->num("SELECT COUNT(*) FROM tb_voucher_order WHERE id=? AND pay_time+INTERVAL 30 DAY<=NOW()",id)==1,2);
+                    assertFalse(pending.isDone());
+                } catch(InterruptedException ex) {throw new IllegalStateException(ex);}
+                return pending;
+            });
+            expectFailure(result.get(),"过期");
+        } finally {pool.shutdownNow();}
+    }
+
     private void migration09() throws Exception {
         String sql=new String(Files.readAllBytes(new ClassPathResource("db/t09-migrate.sql").getFile().toPath()),"UTF-8")
                 .replace("tb_voucher_order","trial09").replace("tb_order_return","trial_returns")
@@ -1232,7 +1472,10 @@ public final class HmdpRegressionTest {
                 assertEquals(id,redis.opsForHash().get("seckill:buyers:"+voucher,""+owner.id));
                 assertEquals(0,database.queryForObject("SELECT COUNT(*) FROM tb_voucher_order WHERE id=?",Integer.class,id).intValue());
                 listener.start();
-                assertTrue(browser.waitFor(65,TimeUnit.SECONDS));
+                await(()->{
+                    jobs09().processRefunds();
+                    return !browser.isAlive();
+                },100);
                 assertEquals(0,browser.exitValue(),"See browser.log");
                 assertEquals(id,database.queryForObject("SELECT id FROM tb_voucher_order WHERE user_id=? AND voucher_id=?",
                         String.class,owner.id,voucher));

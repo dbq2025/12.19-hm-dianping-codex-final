@@ -16,12 +16,16 @@ public class SeckillOrderQuery {
     private final JdbcTemplate db;
     private static final int SIZE = 20;
     private static final String[] STATES = {"REVIEW", "UNPAID", "PAID", "USED", "CANCELLED", "REFUNDING", "REFUNDED"};
+    private static final String INFO = " LEFT JOIN tb_shop s ON s.id=v.shop_id " +
+            "LEFT JOIN tb_order_refund f ON f.order_id=o.id ";
     private static final String PAYMENT = ",o.pay_value,UNIX_TIMESTAMP(o.pay_deadline) deadline,UNIX_TIMESTAMP() server_now,"+
-            "(SELECT p.state FROM tb_mock_payment p WHERE p.order_id=o.id AND p.state<>'PAID' " +
+            "v.title,s.name shop,UNIX_TIMESTAMP("+CouponService.END+") valid_until,UNIX_TIMESTAMP(o.use_time) used_at," +
+            "f.state refund_state, (o.status=2 AND "+CouponService.VALID+") refundable,"+
+            "("+CouponService.ACTIVE+") active, (SELECT p.state FROM tb_mock_payment p WHERE p.order_id=o.id AND p.state<>'PAID' " +
             "ORDER BY FIELD(p.state,'REVIEW','REFUND_PENDING','REFUNDED') LIMIT 1) reconciliation ";
     private static final String SELECT = "SELECT r.order_id,r.voucher_id,r.result,o.status"+PAYMENT+"FROM tb_seckill_order_result r " +
             "LEFT JOIN tb_voucher_order o ON o.id=r.order_id AND o.user_id=r.user_id AND o.voucher_id=r.voucher_id " +
-            "WHERE r.user_id=? ";
+            "LEFT JOIN tb_voucher v ON v.id=o.voucher_id "+INFO+"WHERE r.user_id=? ";
 
     @Value
     public static class Item {
@@ -33,6 +37,13 @@ public class SeckillOrderQuery {
         Long deadline;
         long serverNow;
         String reconciliation;
+        String title;
+        String shop;
+        Long validUntil;
+        Long usedAt;
+        String refundState;
+        boolean refundable;
+        boolean redeemable;
 
         public boolean isActionable() {
             return "UNPAID".equals(status) && deadline!=null && deadline>serverNow && payValue!=null
@@ -44,7 +55,10 @@ public class SeckillOrderQuery {
         return new Item(rs.getString(1),rs.getString(2),state,type,
                 rs.getObject("pay_value")==null?null:rs.getLong("pay_value"),
                 rs.getObject("deadline")==null?null:rs.getLong("deadline"),
-                rs.getLong("server_now"),rs.getString("reconciliation"));
+                rs.getLong("server_now"),rs.getString("reconciliation"),rs.getString("title"),rs.getString("shop"),
+                rs.getObject("valid_until")==null?null:rs.getLong("valid_until"),
+                rs.getObject("used_at")==null?null:rs.getLong("used_at"),rs.getString("refund_state"),
+                rs.getBoolean("refundable"),rs.getBoolean("refundable") && rs.getBoolean("active"));
     }
 
     private List<Item> results(String filter, Object... params) {
@@ -72,12 +86,12 @@ public class SeckillOrderQuery {
                 && id.equals(redis.opsForHash().get("seckill:buyers:" + voucher, "" + user))
                 && redis.opsForHash().hasKey("seckill:delivery:" + voucher, id)
                 && !redis.opsForHash().hasKey("seckill:delivery:" + voucher, id + ":review");
-        return new Item(id, voucher, waiting ? "PROCESSING" : "REVIEW",1,null,null,0,null);
+        return new Item(id, voucher, waiting ? "PROCESSING" : "REVIEW",1,null,null,0,null,null,null,null,null,null,false,false);
     }
 
     private List<Item> regular(String filter, Object... params) {
         return db.query("SELECT o.id,o.voucher_id,o.status"+PAYMENT+"FROM tb_voucher_order o "+
-                "JOIN tb_voucher v ON v.id=o.voucher_id AND v.type=0 WHERE o.user_id=? "+filter,
+                "JOIN tb_voucher v ON v.id=o.voucher_id AND v.type=0 "+INFO+"WHERE o.user_id=? "+filter,
                 (rs,n) -> {
                     int status = rs.getInt(3);
                     return item(rs,status>0 && status<STATES.length ? STATES[status] : "REVIEW",
@@ -109,6 +123,18 @@ public class SeckillOrderQuery {
                 before==null ? Long.MAX_VALUE : before-1,SIZE+1));
         for (Item row : rows) merged.put(Long.valueOf(row.orderId), row);
         List<Item> page = new ArrayList<>(merged.values());
+        return page(page);
+    }
+
+    public Result usable(long user,Long before) {
+        return page(db.query("SELECT o.id,o.voucher_id,v.type+0"+PAYMENT+"FROM tb_voucher_order o " +
+                        "JOIN tb_voucher v ON v.id=o.voucher_id "+INFO+
+                        "WHERE o.user_id=? AND o.status=2 AND o.id<=? AND "+CouponService.ACTIVE+
+                        " AND "+CouponService.VALID+" ORDER BY o.id DESC LIMIT ?",
+                (rs,n)->item(rs,"PAID",rs.getInt(3)),user,before==null?Long.MAX_VALUE:before-1,SIZE+1));
+    }
+
+    private Result page(List<Item> page) {
         Map<String,Object> data = new LinkedHashMap<>();
         if (page.size() > SIZE) {
             page = page.subList(0, SIZE);

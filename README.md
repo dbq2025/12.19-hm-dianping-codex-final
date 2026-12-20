@@ -31,6 +31,14 @@
 
 3. 将自行准备的 `nginx.exe` 放在 `hmdp-nginx` 下。在仓库根目录另开终端，运行 `.\hmdp-nginx\start-nginx.bat`，打开 [本地首页](http://127.0.0.1:8080/)。Nginx 将接口请求转发至 8081。结束后使用 `.\hmdp-nginx\stop-nginx.bat` 停止前端代理。
 
+## T10 核销与售后
+
+新卷在 T09 后自动执行 [T10 迁移](hm-dianping/src/main/resources/db/t10-migrate.sql)。旧卷先核对 T09 及之前增量，备份、停止写入后再执行本次脚本。新版本查单会读新表，启动前须完成迁移。不要对已有卷执行初始化脚本。
+
+在“我的订单 → 查看可用券”选单并出示核销码。商户在“门店发券”选择所属门店，粘贴并确认。付款起 30 天内可用，凭证至多有效 5 分钟，换码后旧码作废。仅在可信环境出示，勿分享截图。核销响应丢失可用原码重试，同店提示已核销时可让买家刷新核对。
+
+已付未核销可在详情申请全额模拟退款，过期也可退。退款中禁止使用，不补库存、不恢复秒杀资格。沿用 hmdp.payment.jobs 调度开关。核对 tb_voucher_order、tb_order_redemption、tb_order_refund 和 tb_mock_payment。退款连续失败 8 次后进入 REVIEW，核对 RETRY 原因后由内部 OrderRefunds.retryReviewed(orderId) 原号重排。MISMATCH 须核对流水和金额，不自动重排。模拟结果仅在本库生效。见 [T10 任务记录](docs/T10-核销与售后.md)。
+
 ## T09 模拟支付与关单
 
 新卷自动执行 [T09 迁移](hm-dianping/src/main/resources/db/t09-migrate.sql)。旧库须先核对 T02、T03、T07、T08，备份并停止旧写入者，再单独执行增量脚本。旧订单不补截止时间，仅供查询。回补产生后旧 Lua 会误判库存，勿混跑或直接降级。

@@ -22,6 +22,14 @@ public class MerchantController {
     private final VoucherSales sales;
     private final VoucherListCacheService cache;
 
+    private final com.hmdp.service.impl.CouponService coupons;
+
+    @PostMapping("/shops/{id}/redeem")
+    public Result redeem(@PathVariable("id") long id,@RequestBody com.fasterxml.jackson.databind.JsonNode body) {
+        if (body.size()!=1 || !body.path("code").isTextual()) return Result.fail("核销参数错误");
+        return coupons.redeem(id,body.get("code").asText());
+    }
+
     @ModelAttribute
     public void privateResponse(HttpServletResponse response) {
         response.setHeader("Cache-Control","no-store");

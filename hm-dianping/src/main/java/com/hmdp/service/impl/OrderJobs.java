@@ -15,6 +15,7 @@ import java.util.List;
 public class OrderJobs {
     private final JdbcTemplate db;
     private final OrderLifecycle lifecycle;
+    private final OrderRefunds afterSales;
     private final SeckillActivity activity;
     private final StringRedisTemplate redis;
     @Value("${hmdp.payment.jobs:true}") private boolean enabled;
@@ -25,6 +26,19 @@ public class OrderJobs {
         expire();
         sync();
         refunds();
+        processRefunds();
+    }
+
+    public void processRefunds() {
+        for (OrderRefunds.Receipt receipt:afterSales.due()) {
+            try {
+                afterSales.complete(receipt,true);
+            } catch (RuntimeException e) {
+                log.warn("Refund pending order={}",receipt.getOrder(),e);
+                try { afterSales.failed(receipt); }
+                catch (RuntimeException retry) { log.warn("Refund retry unavailable",retry); }
+            }
+        }
     }
 
     public void expire() {

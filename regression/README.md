@@ -23,6 +23,10 @@ $project = '替换为脚本输出的 Regression project'
 docker exec "${project}-redis-1" redis-cli GET login:code:13890000990
 ```
 
+## T10 验证入口
+
+在仓库根目录执行 `pwsh -NoProfile -File ./regression/Test-Hmdp.ps1 -Browser`。仅用隔离库。T10 覆盖迁移重放、双店鉴权、凭证轮换、两类券各 20 路并发、锁等待跨期、约束故障回滚和独立 JVM 退款补扫。浏览器测试由主测试进程驱动同一退款扫描方法，避免依赖定时器。验收查看 regression.log 和 browser.log，禁止记录凭证明文。详见 [T10 任务记录](../docs/T10-核销与售后.md)。
+
 ## T09 验证入口
 
 从根目录执行 `pwsh -NoProfile -File ./regression/Test-Hmdp.ps1 -Browser`。新卷和模拟 T08 旧表分别演练，主测试进程关闭自动扫描以控制竞争，独立 JVM 启用定时任务验证重启补扫。仅隔离环境允许注入检查约束、停止 Redis 和终止专用子进程。证据位置和判定规则见 [T09 任务记录](../docs/T09-支付与关单.md)。
