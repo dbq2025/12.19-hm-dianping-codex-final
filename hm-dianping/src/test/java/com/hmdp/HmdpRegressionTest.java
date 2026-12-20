@@ -6,6 +6,7 @@ import org.springframework.kafka.support.SendResult;
 import org.springframework.util.concurrent.ListenableFuture;
 import org.springframework.test.util.ReflectionTestUtils;
 import com.hmdp.service.impl.SeckillActivity;
+import com.hmdp.service.impl.SeckillRecovery;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import com.hmdp.service.IVoucherService;
@@ -94,6 +95,11 @@ public final class HmdpRegressionTest {
             @Override
             public ListenableFuture<SendResult<String,Object>> send(String topic, String key, Object data) {
                 sends.add(data.toString());
+                if ("hold".equals(sendFault)) {
+                    try { Thread.sleep(90000); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                    throw new IllegalStateException("abandoned before broker send");
+                }
                 if ("sync".equals(sendFault)) throw new IllegalStateException("injected");
                 if ("async".equals(sendFault)) {
                     org.springframework.util.concurrent.SettableListenableFuture<SendResult<String,Object>> failed =
@@ -134,6 +140,8 @@ public final class HmdpRegressionTest {
                 "--server.address=127.0.0.1",
                 "--server.port=" + (args.length == 0 ? "18081" : "0"),
                 "--hmdp.seckill.consume=false",
+                "--hmdp.recovery.enabled=false",
+                "--hmdp.recovery.delay=300","--hmdp.recovery.interval=150","--hmdp.recovery.batch=2",
                 "--spring.datasource.url=jdbc:mysql://127.0.0.1:13307/hmdp?serverTimezone=UTC&useSSL=false&allowPublicKeyRetrieval=true",
                 "--spring.datasource.username=hmdp",
                 "--spring.datasource.hikari.connection-init-sql=SET SESSION innodb_lock_wait_timeout=2",
@@ -145,10 +153,34 @@ public final class HmdpRegressionTest {
         );
         try (ConfigurableApplicationContext running = context) {
             assertEquals("127.0.0.1:19092",context.getEnvironment().getProperty("spring.kafka.bootstrap-servers"));
+            if (args.length>0 && "reconcile".equals(args[0]) && "test".equals(mode)) {
+                System.out.println(context.getBean(SeckillRecovery.class).command(java.util.Arrays.copyOfRange(args,1,args.length)));
+                return;
+            }
+            if (args.length == 2 && "claim".equals(args[0]) && "test".equals(mode)) {
+                new HmdpRegressionTest(context,project).sendFault="hold";
+                context.getBean(SeckillRecovery.class).command(args[1],"repair","853000","claim");
+                return;
+            }
+            if (args.length == 2 && "terminate".equals(args[0]) && "test".equals(mode)) {
+                context.getBean(com.hmdp.service.impl.SeckillOrderTransaction.class)
+                        .terminate(order(Long.parseLong(args[1]),852001,81001),"interrupted");
+                Thread.sleep(90000);
+                return;
+            }
+            if (args.length == 2 && "reserve".equals(args[0]) && "test".equals(mode)) {
+                String result = context.getBean(com.hmdp.service.impl.SeckillActivity.class)
+                        .reserve(Long.parseLong(args[1]),81001,850001);
+                assertTrue(result.startsWith("NEW:"));
+                try { Files.createFile(Paths.get(runDirectory,"reserved")); } catch (java.io.IOException e) { throw new IllegalStateException(e); }
+                Thread.sleep(90000);
+                return;
+            }
             if (args.length == 1 && "crash".equals(args[0]) && "test".equals(mode)) {
                 KafkaRegression.child(context);
                 return;
             }
+            if (args.length!=0) throw new IllegalArgumentException("Unknown regression command");
             if ("serve".equals(mode)) {
                 Path stopSignal = Paths.get(runDirectory, "stop");
                 while (!Files.exists(stopSignal)) {
@@ -197,6 +229,11 @@ public final class HmdpRegressionTest {
         listeners.getListenerContainer("seckill-v1").stop();
         verify("T04 crash before offset commit", () -> new KafkaRegression(context).restart(addVoucher("T04 restart")));
         listeners.getListenerContainer("seckill-v1").stop();
+        verify("T05 crash before send", () -> new KafkaRegression(context).beforeSend(addVoucher("T05 crash")));
+        verify("T05 paused broker", () -> pausedBroker(addVoucher("T05 broker")));
+        verify("T05 retry budget and report", () -> retries(addVoucher("T05 retries")));
+        verify("T05 abandoned claim", () -> abandoned(addVoucher("T05 lease")));
+        verify("T05 termination and race", () -> termination(addVoucher("T05 termination")));
         verify("new seckill voucher list and Redis stock initialization", this::newVoucher);
         verify("20 clients, 5 reservations and Redis duplicate replay", this::seckill);
 
@@ -803,6 +840,180 @@ public final class HmdpRegressionTest {
         assertTrue(response.getStatusCode().is5xxServerError()
                 || (body != null && body.path("success").isBoolean() && !body.path("success").asBoolean()),
                 "Dependency outage must return an explicit failure");
+    }
+
+    private void pausedBroker(long v) throws Exception {
+        KafkaRegression kafka=new KafkaRegression(context);
+        long before=kafka.offset();
+        org.springframework.kafka.listener.MessageListenerContainer listener=listeners.getListenerContainer("seckill-v1");
+        listener.start();
+        try {
+            await(() -> listener.getAssignedPartitions()!=null && !listener.getAssignedPartitions().isEmpty(),30);
+            docker("pause","kafka");
+            try {
+                String event=kafka.reserve(v,850002);
+                context.getBean(com.hmdp.service.impl.VoucherOrderServiceImpl.class)
+                        .publish(v,81001L,850002,json.readTree(event).get("acceptedAt").asLong(),"0");
+                Thread.sleep(500);
+                assertEquals(1L,activity.inspect(v).get("stockGap"));
+                assertEquals("PENDING",delivery(v,"850002"));
+                System.out.println("T05 broker paused gap=1 PENDING offset="+before);
+            } finally { docker("unpause","kafka"); }
+            kafka.advanced(before);
+            await(() -> "SENT".equals(delivery(v,"850002")),10);
+            assertEquals(0L,activity.inspect(v).get("stockGap"));
+            assertEquals(1,database.queryForObject("SELECT COUNT(*) FROM tb_voucher_order WHERE id=850002",Integer.class).intValue());
+            System.out.println("T05 broker resumed SENT gap=0 offset="+kafka.offset());
+        } finally { listener.stop(); }
+    }
+
+    private Object delivery(long v,String field) {
+        return redis.opsForHash().get("seckill:delivery:"+v,field);
+    }
+
+    private void retries(long v) throws Exception {
+        SeckillRecovery job=context.getBean(SeckillRecovery.class);
+        int start=sends.size();
+        for (int i=0;i<4;i++) assertTrue(activity.reserve(v,81100+i,851000+i).startsWith("NEW:"));
+        // Force ties without changing the original buyer/ID pairs.
+        long stamp=redis.opsForZSet().score("seckill:pending:"+v,"851000").longValue();
+        for (int i=1;i<4;i++) {
+            redis.opsForZSet().add("seckill:pending:"+v,""+(851000+i),stamp);
+            redis.opsForHash().put("seckill:records:"+v,""+(851000+i),(81100+i)+":"+v+":"+stamp);
+        }
+        assertThrows(IllegalArgumentException.class,()->job.command(""+v,"repair"));
+        assertThrows(IllegalArgumentException.class,()->job.command(""+v,"terminate","851000","early"));
+        assertThrows(IllegalArgumentException.class,()->job.command(""+v,"repair","850002","wrong"));
+        Map<String,Object> snapshot=activity.inspect(v);
+        assertTrue(job.command(""+v).contains("gap=4"));
+        assertEquals(snapshot,activity.inspect(v));
+        assertEquals(start,sends.size());
+        assertNull(delivery(v,"851000:retries"));
+        Thread.sleep(350);
+        sendFault="sync";
+        ExecutorService pool=Executors.newFixedThreadPool(2);
+        try {
+            Future<?> first=pool.submit(()->job.scan(v));
+            Future<?> second=pool.submit(()->job.scan(v));
+            first.get(); second.get();
+            for(int i=0;i<3;i++) job.scan(v);
+            assertEquals(start+4,sends.size());
+            assertFalse(activity.update("delivery",v,81100,851000,
+                    redis.opsForZSet().score("seckill:pending:"+v,"851000").longValue(),"SENT"));
+            for (int wait:new int[]{360,660,1260}) {
+                Thread.sleep(wait);
+                for(int i=0;i<3;i++) job.scan(v);
+            }
+            assertEquals(start+12,sends.size());
+            for(int i=0;i<4;i++) {
+                assertEquals("LIMIT",delivery(v,(851000+i)+":review"));
+                assertEquals("FAILED:IllegalStateException",delivery(v,(851000+i)+":error"));
+            }
+            System.out.println("T05 retry limit "+job.command(""+v));
+            context.getBean(IVoucherOrderService.class).createVoucherOrder(order(v,851000,81100));
+            for(int i=0;i<3;i++) job.scan(v);
+            assertEquals(start+12,sends.size());
+            assertNull(delivery(v,"851000:review"));
+            assertNotNull(redis.opsForZSet().score("seckill:created:"+v,"851000"));
+            assertEquals("COMPLETE",job.command(""+v,"terminate","851000","already_created"));
+            assertEquals("RETRY_4",job.command(""+v,"repair","851001","manual"));
+        } finally {
+            pool.shutdownNow();
+            sendFault="";
+        }
+        redis.delete("seckill:records:"+v);
+        assertTrue(job.command(""+v).startsWith("UNKNOWN"));
+        assertFalse(redis.hasKey("seckill:pause:"+v));
+        job.scan(v);
+        assertTrue(redis.hasKey("seckill:pause:"+v));
+    }
+
+    private static com.hmdp.entity.VoucherOrder order(long v,long id,long user) {
+        return new com.hmdp.entity.VoucherOrder().setId(id).setUserId(user).setVoucherId(v);
+    }
+
+    private void abandoned(long v) throws Exception {
+        KafkaRegression kafka=new KafkaRegression(context);
+        kafka.reserve(v,853000);
+        Process child=new ProcessBuilder(Paths.get(System.getProperty("java.home"),"bin","java.exe").toString(),
+                "-Dfile.encoding=UTF-8","-cp",System.getProperty("java.class.path"),HmdpRegressionTest.class.getName(),
+                "claim",""+v).redirectErrorStream(true).redirectOutput(Paths.get(System.getenv("HMDP_REGRESSION_RUN_DIR"),
+                "claim.log").toFile()).start();
+        try {
+            await(() -> "1".equals(delivery(v,"853000:retries")),70);
+            assertEquals("PENDING",delivery(v,"853000"));
+        } finally {
+            child.destroyForcibly();
+            assertTrue(child.waitFor(10,TimeUnit.SECONDS));
+        }
+        Thread.sleep(350);
+        long before=kafka.offset();
+        org.springframework.kafka.listener.MessageListenerContainer listener=listeners.getListenerContainer("seckill-v1");
+        listener.start();
+        try {
+            context.getBean(SeckillRecovery.class).scan(v);
+            kafka.advanced(before);
+            assertEquals("2",delivery(v,"853000:retries"));
+            assertEquals(0L,activity.inspect(v).get("stockGap"));
+            assertNotNull(redis.opsForZSet().score("seckill:created:"+v,"853000"));
+            System.out.println("T05 abandoned claim=1 takeover=2 gap=0");
+        } finally { listener.stop(); }
+    }
+
+    private void termination(long v) throws Exception {
+        SeckillRecovery job=context.getBean(SeckillRecovery.class);
+        KafkaRegression kafka=new KafkaRegression(context);
+        String event=kafka.reserve(v,852000);
+        String d="seckill:delivery:"+v;
+        redis.opsForHash().put(d,"852000:review","NO_STOCK");
+        assertEquals("RELEASED",job.command(""+v,"terminate","852000","confirmed"));
+        assertEquals("ALREADY_RELEASED",job.command(""+v,"terminate","852000","again"));
+        assertEquals("5",redis.opsForValue().get("seckill:stock:"+v));
+        assertTrue(activity.reserve(v,81001,852001).startsWith("NEW:"));
+        assertEquals("ALREADY_RELEASED",job.command(""+v,"repair","852000","again"));
+        assertEquals("852001",redis.opsForHash().get("seckill:buyers:"+v,"81001"));
+        org.springframework.kafka.listener.MessageListenerContainer listener=listeners.getListenerContainer("seckill-v1");
+        listener.start();
+        try {
+            kafka.advanced(kafka.send("852000",event));
+            assertEquals(0,database.queryForObject("SELECT COUNT(*) FROM tb_voucher_order WHERE id=852000",Integer.class).intValue());
+            assertEquals("TERMINATED",json.readTree(kafka.read(com.hmdp.consumer.OrderQuarantine.DLT,7).get(6).value()).get("reason").asText());
+        } finally { listener.stop(); }
+        Process child=new ProcessBuilder(Paths.get(System.getProperty("java.home"),"bin","java.exe").toString(),
+                "-Dfile.encoding=UTF-8","-cp",System.getProperty("java.class.path"),HmdpRegressionTest.class.getName(),
+                "terminate",""+v).redirectErrorStream(true).redirectOutput(Paths.get(System.getenv("HMDP_REGRESSION_RUN_DIR"),
+                "terminate.log").toFile()).start();
+        try {
+            await(() -> database.queryForObject("SELECT COUNT(*) FROM tb_seckill_order_result WHERE order_id=852001 AND result='TERMINATED'",Integer.class)==1,70);
+        } finally {
+            child.destroyForcibly();
+            assertTrue(child.waitFor(10,TimeUnit.SECONDS));
+        }
+        assertEquals(1L,activity.inspect(v).get("stockGap"));
+        Thread.sleep(350);
+        job.scan(v);
+        assertEquals(0L,activity.inspect(v).get("stockGap"));
+        assertEquals("voucher="+v+" mysql=5 redis=5 orders=0 gap=0",job.command(""+v));
+        assertTrue(activity.reserve(v,81001,852002).startsWith("NEW:"));
+        redis.opsForHash().put(d,"852002:review","CONFLICT");
+        ExecutorService pool=Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.CyclicBarrier gate=new java.util.concurrent.CyclicBarrier(2);
+            Future<String> a=pool.submit(()->{
+                gate.await();
+                try {return context.getBean(IVoucherOrderService.class).createVoucherOrder(order(v,852002,81001)).name();}
+                catch (IVoucherOrderService.OrderRejected e) {return e.reason.name();}
+            });
+            Future<String> b=pool.submit(()->{gate.await();return job.command(""+v,"terminate","852002","race");});
+            String winner=a.get(10,TimeUnit.SECONDS);
+            String result=b.get(10,TimeUnit.SECONDS);
+            assertTrue("CREATED".equals(winner)||"TERMINATED".equals(winner));
+            assertEquals(winner,database.queryForObject("SELECT result FROM tb_seckill_order_result WHERE order_id=852002",String.class));
+            assertEquals("CREATED".equals(winner)?"COMPLETE":"RELEASED",result);
+            assertEquals(0L,activity.inspect(v).get("stockGap"));
+            assertEquals("CREATED".equals(winner)?"4":"5",redis.opsForValue().get("seckill:stock:"+v));
+            System.out.println("T05 late=TERMINATED race="+winner+" "+job.command(""+v));
+        } finally { pool.shutdownNow(); }
     }
 
     private void docker(String action, String dependency) throws Exception {

@@ -31,6 +31,7 @@ import static com.hmdp.consumer.SeckillVoucherConsumer.TOPIC;
 import static org.junit.jupiter.api.Assertions.*;
 
 final class KafkaRegression {
+    private final ConfigurableApplicationContext context;
     private final ObjectMapper json = new ObjectMapper();
     private final JdbcTemplate db;
     private final SeckillActivity activity;
@@ -44,6 +45,7 @@ final class KafkaRegression {
 
     @SuppressWarnings("unchecked")
     KafkaRegression(ConfigurableApplicationContext context) {
+        this.context = context;
         db = context.getBean(JdbcTemplate.class);
         activity = context.getBean(SeckillActivity.class);
         producer = context.getBean(KafkaTemplate.class);
@@ -56,7 +58,7 @@ final class KafkaRegression {
     }
 
     // The isolated broker creates one partition. Assign directly, never join the business group.
-    private List<ConsumerRecord<String,String>> read(String topic,int count) {
+    List<ConsumerRecord<String,String>> read(String topic,int count) {
         Properties props = new Properties();
         props.put("bootstrap.servers",broker);
         props.put("enable.auto.commit","false");
@@ -85,7 +87,7 @@ final class KafkaRegression {
         System.out.println("T04 broker tuples=5 CREATED=5");
     }
 
-    private long offset() throws Exception {
+    long offset() throws Exception {
         try (AdminClient admin = AdminClient.create(Collections.singletonMap("bootstrap.servers",broker))) {
             OffsetAndMetadata committed = admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata()
                     .get(8,TimeUnit.SECONDS).get(PARTITION);
@@ -93,7 +95,7 @@ final class KafkaRegression {
         }
     }
 
-    private void advanced(long sent) throws Exception {
+    void advanced(long sent) throws Exception {
         for (int i=0; i<60; i++) {
             if (offset()>sent) return;
             Thread.sleep(250);
@@ -101,7 +103,7 @@ final class KafkaRegression {
         fail("offset stuck at " + offset());
     }
 
-    private String reserve(long voucher,long id) {
+    String reserve(long voucher,long id) {
         assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM tb_seckill_order_result WHERE order_id=?",Integer.class,id).intValue());
         String result = activity.reserve(voucher,81001,id);
         assertTrue(result.startsWith("NEW:"));
@@ -109,7 +111,7 @@ final class KafkaRegression {
                 .put("voucherId",""+voucher).put("acceptedAt",Long.parseLong(result.substring(4))).toString();
     }
 
-    private long send(String key,String value) throws Exception {
+    long send(String key,String value) throws Exception {
         RecordMetadata metadata = producer.send(TOPIC,key,value).get(10,TimeUnit.SECONDS).getRecordMetadata();
         assertEquals(0,metadata.partition());
         return metadata.offset();
@@ -190,6 +192,42 @@ final class KafkaRegression {
         ReflectionTestUtils.setField(test.listener,"orders",proxy.getProxy());
         test.container.start();
         Thread.sleep(100000);
+    }
+
+    void beforeSend(long voucher) throws Exception {
+        long before = offset();
+        Process child = new ProcessBuilder(Paths.get(System.getProperty("java.home"),"bin","java.exe").toString(),
+                "-Dfile.encoding=UTF-8","-cp",System.getProperty("java.class.path"),HmdpRegressionTest.class.getName(),
+                "reserve",Long.toString(voucher)).redirectErrorStream(true).redirectOutput(runFile("reserve.log").toFile()).start();
+        try {
+            for (int i=0;i<350 && child.isAlive() && !Files.exists(runFile("reserved"));i++) Thread.sleep(200);
+            assertTrue(Files.exists(runFile("reserved")));
+            check(voucher,0);
+            assertEquals(1L,activity.inspect(voucher).get("stockGap"));
+        } finally {
+            child.destroyForcibly();
+            assertTrue(child.waitFor(10,TimeUnit.SECONDS));
+        }
+        System.out.println("T05 before recovery order=850001 db=0 gap=1 offset="+before);
+        String raw = ((java.util.Map<?,?>)activity.inspect(voucher).get("seckill:records:"+voucher)).get("850001").toString();
+        assertEquals("PENDING",((java.util.Map<?,?>)activity.inspect(voucher).get("seckill:delivery:"+voucher)).get("850001"));
+        Map<String,Object> options=new HashMap<>();
+        options.put("hmdp.recovery.voucher",voucher);
+        options.put("hmdp.recovery.enabled",true);
+        container.start();
+        context.getEnvironment().getPropertySources().addFirst(new org.springframework.core.env.MapPropertySource("timerTest",options));
+        try {
+            advanced(before);
+            ConsumerRecord<String,String> recovered=read(TOPIC,(int)before+1).get((int)before);
+            JsonNode event=listener.validate(recovered.key(),recovered.value());
+            assertEquals("850001",recovered.key());
+            assertEquals(raw,event.get("userId").asText()+":"+event.get("voucherId").asText()+":"+event.get("acceptedAt").asText());
+            System.out.println("T05 timer recovered original tuple at "+before+" committed="+offset());
+            check(voucher,1);
+        } finally {
+            context.getEnvironment().getPropertySources().remove("timerTest");
+            container.stop();
+        }
     }
 
     void restart(long voucher) throws Exception {
