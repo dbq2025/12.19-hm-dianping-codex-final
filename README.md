@@ -37,7 +37,7 @@
 
 在“我的订单 → 查看可用券”选单并出示核销码。商户在“门店发券”选择所属门店，粘贴并确认。付款起 30 天内可用，凭证至多有效 5 分钟，换码后旧码作废。仅在可信环境出示，勿分享截图。核销响应丢失可用原码重试，同店提示已核销时可让买家刷新核对。
 
-已付未核销可在详情申请全额模拟退款，过期也可退。退款中禁止使用，不补库存、不恢复秒杀资格。沿用 hmdp.payment.jobs 调度开关。核对 tb_voucher_order、tb_order_redemption、tb_order_refund 和 tb_mock_payment。退款连续失败 8 次后进入 REVIEW，核对 RETRY 原因后由内部 OrderRefunds.retryReviewed(orderId) 原号重排。MISMATCH 须核对流水和金额，不自动重排。模拟结果仅在本库生效。见 [T10 任务记录](docs/T10-核销与售后.md)。
+已付未核销可在详情申请全额模拟退款，过期也可退。退款中禁止使用，不补库存、不恢复秒杀资格。沿用 hmdp.payment.jobs 调度开关。核对 tb_voucher_order、tb_order_redemption、tb_order_refund 和 tb_mock_payment。退款连续失败 8 次后进入 REVIEW，核对 RETRY 原因后由内部 OrderRefunds.retryReviewed(orderId) 原号重排。MISMATCH 须核对流水和金额，不自动重排。模拟结果仅在本库生效。见 [T10 任务记录](docs/归档/T10-核销与售后.md)。
 
 ## T09 模拟支付与关单
 
@@ -45,13 +45,13 @@
 
 打开“我的订单”详情，本人可用空请求体 POST /voucher-order/{orderId}/pay 或 /cancel。模拟方式 pay_type=0，金额按订单快照（分），无真实资金。默认建单起 900 秒，截止时拒付。HMDP_PAYMENT_SECONDS 仅影响新单，请使用正整数。定时扫描默认开启，间隔 HMDP_PAYMENT_INTERVAL 默认 5000 毫秒。HMDP_PAYMENT_JOBS=false 会暂停过期扫描、库存同步和模拟退款核对，支付仍检查时限。
 
-排查时按订单号核对 tb_voucher_order、tb_mock_payment、tb_order_return，再看 seckill:returned:券号、buyers 和库存。累计 8 次未完成转 REVIEW。人工核对后可通过内部 OrderJobs.retryReviewed(orderId) 重排，暂停的活动仍须独立核查。缺键时不要直接覆盖库存。见 [T09 任务记录](docs/T09-支付与关单.md)。
+排查时按订单号核对 tb_voucher_order、tb_mock_payment、tb_order_return，再看 seckill:returned:券号、buyers 和库存。累计 8 次未完成转 REVIEW。人工核对后可通过内部 OrderJobs.retryReviewed(orderId) 重排，暂停的活动仍须独立核查。缺键时不要直接覆盖库存。见 [T09 任务记录](docs/归档/T09-支付与关单.md)。
 
 ## T08 商户发券与普通购买
 
 新 Compose 卷按顺序执行 [T08 增量脚本](hm-dianping/src/main/resources/db/t08-migrate.sql)。旧卷升级前先备份，检查订单表字段、索引与历史订单关联。脚本不回填历史价格，不要重跑初始化脚本。未升级时普通购买、订单列表及详情无法正常使用。
 
-绑定后从个人主页进入商户管理，选择门店发布普通券或秒杀券。表单金额单位为元，接口单位为整数分。下架保留已建订单。秒杀需按 V1 配置开启消费。普通券同步创建待付款订单，同一账号和请求号重试返回原单。详见 [T08 任务记录](docs/T08-商户发券与普通购买.md)。
+绑定后从个人主页进入商户管理，选择门店发布普通券或秒杀券。表单金额单位为元，接口单位为整数分。下架保留已建订单。秒杀需按 V1 配置开启消费。普通券同步创建待付款订单，同一账号和请求号重试返回原单。详见 [T08 任务记录](docs/归档/T08-商户发券与普通购买.md)。
 
 ## T07 登录与门店权限
 
