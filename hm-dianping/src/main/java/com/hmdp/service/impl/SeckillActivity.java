@@ -102,7 +102,8 @@ public class SeckillActivity {
         List<String> k = keys(id);
         Map<String,Object> report = new LinkedHashMap<>();
         report.put("mysql", db.queryForMap("SELECT stock,init_state FROM tb_seckill_voucher WHERE voucher_id=?", id));
-        report.put("orders", db.queryForList("SELECT id,user_id FROM tb_voucher_order WHERE voucher_id=?", id));
+        report.put("returns", db.queryForList("SELECT order_id,state,attempts,reason FROM tb_order_return WHERE voucher_id=?", id));
+        report.put("orders", db.queryForList("SELECT id,user_id,CAST(status AS UNSIGNED) AS status FROM tb_voucher_order WHERE voucher_id=?", id));
         for (int i = 0; i < k.size(); i++) {
             if (i == 5 || i == 6) continue;
             String key = k.get(i);

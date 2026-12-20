@@ -142,7 +142,7 @@ public final class HmdpRegressionTest {
                 "--hmdp.demo.enabled=true", "--hmdp.upload.root=" + runDirectory + "/imgs",
                 "--server.port=" + (args.length == 0 ? "18081" : "0"),
                 "--hmdp.seckill.consume=false",
-                "--hmdp.recovery.enabled=false",
+                "--hmdp.recovery.enabled=false","--hmdp.payment.jobs="+("serve".equals(mode) || args.length>0 && "scan09".equals(args[0])),
                 "--hmdp.recovery.delay=300","--hmdp.recovery.interval=150","--hmdp.recovery.batch=2",
                 "--spring.datasource.url=jdbc:mysql://127.0.0.1:13307/hmdp?serverTimezone=UTC&useSSL=false&allowPublicKeyRetrieval=true",
                 "--spring.datasource.username=hmdp",
@@ -157,6 +157,17 @@ public final class HmdpRegressionTest {
             assertEquals("127.0.0.1:19092",context.getEnvironment().getProperty("spring.kafka.bootstrap-servers"));
             if (args.length>0 && "reconcile".equals(args[0]) && "test".equals(mode)) {
                 System.out.println(context.getBean(SeckillRecovery.class).command(java.util.Arrays.copyOfRange(args,1,args.length)));
+                return;
+            }
+            if (args.length==2 && "return09".equals(args[0]) && "test".equals(mode)) {
+                new TransactionTemplate(context.getBean(PlatformTransactionManager.class)).executeWithoutResult(tx->{
+                    context.getBean(com.hmdp.service.impl.OrderJobs.class).restore(Long.parseLong(args[1]));
+                    try {Thread.sleep(90000);} catch (InterruptedException e) {throw new IllegalStateException(e);}
+                });
+                return;
+            }
+            if (args.length==2 && "scan09".equals(args[0]) && "test".equals(mode)) {
+                Thread.sleep(90000);
                 return;
             }
             if (args.length == 2 && "claim".equals(args[0]) && "test".equals(mode)) {
@@ -216,6 +227,7 @@ public final class HmdpRegressionTest {
         verify("active regular voucher in shop listing", this::regularVoucher);
         verify("T03 migration", this::migrateActivity);
         verify("T07 merchant scope", this::merchantScope);
+        verify("T09 migration",this::migration09);
         verify("T08 migration", this::migration08);
         verify("T08 cache and availability", this::cache08);
         verify("T08 rollback and off shelf", this::race08);
@@ -234,6 +246,10 @@ public final class HmdpRegressionTest {
         verify("seckill reservations match MySQL orders and stock", this::seckillPersistence);
         // The V1 probe above reads Kafka from offset zero. Only publish other orders afterwards.
         verify("T08 orders", this::orders08);
+        verify("T09 payment and close",this::race09);
+        verify("T09 deadline and mock notifications",this::time09);
+        verify("T09 stock return and crash",this::returns09);
+        verify("T09 paged expiration and restart",this::pages09);
         verify("T04 sends, pause, duplicate and replay", this::sendAndPause);
         if ("1".equals(System.getenv("HMDP_BROWSER_TEST"))) {
             verify("T06 browser A5 and T07 session and upload", this::browserOrders);
@@ -599,6 +615,260 @@ public final class HmdpRegressionTest {
         assertEquals(published, received.stream().sorted().collect(Collectors.toList()), "Each article must appear exactly once");
         JsonNode exhausted = get("/blog/of/follow?lastId=" + minTime + "&offset=" + offset, reader);
         assertTrue(exhausted.isMissingNode() || exhausted.isNull(), "The exhausted cursor must stay empty");
+    }
+
+    private void time09() throws Exception {
+        Account a=login(272);
+        long old=ordinary09(a);
+        database.update("UPDATE tb_voucher_order SET pay_deadline=NULL WHERE id=?",old);
+        for (String action:new String[]{"pay","cancel"})
+            expectFailure(request(HttpMethod.POST,"/voucher-order/"+old+"/"+action,a,null),"历史");
+        com.hmdp.service.impl.OrderLifecycle life=context.getBean(com.hmdp.service.impl.OrderLifecycle.class);
+        long locked=ordinary09(a);
+        ExecutorService pool=Executors.newSingleThreadExecutor();
+        try {
+            Future<Boolean> pay=transaction.execute(status->{
+                database.update("UPDATE tb_voucher_order SET pay_deadline=NOW()+INTERVAL 2 SECOND WHERE id=?",locked);
+                Future<Boolean> pending=pool.submit(()->transaction.execute(tx->{
+                    database.execute("SET SESSION innodb_lock_wait_timeout=10");
+                    try { return life.act(locked,a.id,true).getSuccess(); }
+                    finally { database.execute("SET SESSION innodb_lock_wait_timeout=2"); }
+                }));
+                try {
+                    await(()->num("SELECT COUNT(*) FROM information_schema.processlist WHERE id<>CONNECTION_ID() "+
+                            "AND info LIKE 'SELECT voucher_id,status,pay_value,pay_deadline%FOR UPDATE%'")>0,4);
+                    assertEquals(1,num("SELECT COUNT(*) FROM tb_voucher_order WHERE id=? AND pay_deadline>NOW()",locked));
+                    await(()->num("SELECT COUNT(*) FROM tb_voucher_order WHERE id=? AND pay_deadline<=NOW()",locked)==1,4);
+                    assertFalse(pending.isDone());
+                } catch(InterruptedException ex) {throw new IllegalStateException(ex);}
+                return pending;
+            });
+            assertFalse(pay.get());
+        } finally {pool.shutdownNow();}
+        assertEquals(1,num("SELECT COUNT(*) FROM tb_voucher_order WHERE id=? AND status=4 AND close_reason='TIMEOUT'",locked));
+        long id=ordinary09(a);
+        transaction.executeWithoutResult(tx->{
+            database.execute("SET timestamp=1800000000");
+            try {
+                database.update("UPDATE tb_voucher_order SET pay_deadline=NOW() WHERE id=?",id);
+                assertFalse(life.act(id,a.id,true).getSuccess());
+            } finally {database.execute("SET timestamp=0");}
+        });
+        assertEquals(4,num("SELECT status+0 FROM tb_voucher_order WHERE id=?",id));
+        long onTime=ordinary09(a);
+        life.notified("accepted",onTime,a.id,1990);
+        life.notified("accepted",onTime,a.id,1990);
+        assertEquals(2,num("SELECT status+0 FROM tb_voucher_order WHERE id=?",onTime));
+        assertTrue(change09(onTime,a,"pay"));
+        assertEquals(1,num("SELECT COUNT(*) FROM tb_mock_payment WHERE order_id=?",onTime));
+        long late=ordinary09(a);
+        database.update("UPDATE tb_voucher_order SET pay_deadline=NOW()-INTERVAL 1 SECOND WHERE id=?",late);
+        life.notified("late",late,a.id,1990);
+        life.notified("late",late,a.id,1990);
+        life.notified("bad",late,a.id,123);
+        assertEquals(1,num("SELECT COUNT(*) FROM tb_mock_payment WHERE order_id=? AND state='REVIEW'",late));
+        database.execute("ALTER TABLE tb_mock_payment ADD CONSTRAINT no_refund CHECK (state<>'REFUNDED')");
+        try {
+            jobs09().refunds();
+            assertEquals(1,num("SELECT COUNT(*) FROM tb_mock_payment WHERE state='REFUND_PENDING' AND order_id=?",late));
+        } finally {database.execute("ALTER TABLE tb_mock_payment DROP CHECK no_refund");}
+        jobs09().refunds();
+        life.notified("late",late,a.id,1990);
+        assertEquals(1,num("SELECT COUNT(*) FROM tb_mock_payment WHERE state='REFUNDED' AND order_id=?",late));
+        assertEquals(4,num("SELECT status+0 FROM tb_voucher_order WHERE id=?",late));
+    }
+
+    private void returns09() throws Exception {
+        Account a=login(273),b=login(274);
+        long v=success(request(HttpMethod.POST,"/voucher/seckill",merchant,voucherBody("T09 returns").put("stock",1))).asLong();
+        long ended=success(request(HttpMethod.POST,"/voucher/seckill",merchant,
+                voucherBody("T09 end").put("endTime",LocalDateTime.now().plusSeconds(5).toString()))).asLong();
+        assertTrue(activity.reserve(ended,a.id,880010).startsWith("NEW:"));
+        long end=Long.parseLong(redis.opsForHash().get("seckill:activity:"+ended,"end").toString());
+        await(()->redis.execute(new DefaultRedisScript<>("return tonumber(redis.call('time')[1])*1000",Long.class),
+                java.util.Collections.emptyList())>=end,20);
+        context.getBean(IVoucherOrderService.class).createVoucherOrder(order(ended,880010,a.id));
+        assertTrue(get("/voucher-order/880010",a).path("actionable").asBoolean());
+        database.update("UPDATE tb_voucher_order SET pay_deadline=NOW()-INTERVAL 1 SECOND WHERE id=880010");
+        ExecutorService closing=Executors.newFixedThreadPool(2);
+        try {
+            Future<?> scan=closing.submit(()->jobs09().expire());
+            assertFalse(change09(880010,a,"pay"));
+            scan.get();
+        } finally {closing.shutdownNow();}
+        jobs09().sync();
+        assertEquals(1,num("SELECT COUNT(*) FROM tb_order_return WHERE order_id=880010 AND state='DONE'"));
+        assertEquals("5",redis.opsForValue().get(SECKILL_STOCK_KEY+ended));
+        assertEquals("ENDED",activity.reserve(ended,b.id,880011));
+        long id=880001;
+        assertTrue(activity.reserve(v,a.id,id).startsWith("NEW:"));
+        assertFalse(change09(id,a,"pay"));
+        assertFalse(change09(id,a,"cancel"));
+        Thread.sleep(1100);
+        context.getBean(IVoucherOrderService.class).createVoucherOrder(order(v,id,a.id));
+        assertEquals(900,num("SELECT TIMESTAMPDIFF(SECOND,create_time,pay_deadline) FROM tb_voucher_order WHERE id=?",id));
+        database.execute("ALTER TABLE tb_order_return ADD CONSTRAINT no_return CHECK(order_id<>880001)");
+        try {
+            assertFalse(change09(id,a,"cancel"));
+            assertEquals(1,num("SELECT status+0 FROM tb_voucher_order WHERE id=?",id));
+            assertEquals(0,num("SELECT stock FROM tb_seckill_voucher WHERE voucher_id=?",v));
+        } finally {database.execute("ALTER TABLE tb_order_return DROP CHECK no_return");}
+        assertTrue(change09(id,a,"cancel"));
+        assertEquals(1,num("SELECT stock FROM tb_seckill_voucher WHERE voucher_id=?",v));
+        assertNotNull(redis.opsForZSet().score("seckill:pending:"+v,""+id));
+        Process worker=worker09("return09",""+id);
+        try {
+            await(()->Boolean.TRUE.equals(redis.opsForSet().isMember("seckill:returned:"+v,""+id)) || !worker.isAlive(),60);
+            assertTrue(worker.isAlive());
+        } finally {worker.destroyForcibly();assertTrue(worker.waitFor(10,TimeUnit.SECONDS));}
+        assertEquals(1,num("SELECT COUNT(*) FROM tb_order_return WHERE order_id=? AND state='PENDING'",id));
+        assertTrue(context.getBean(SeckillRecovery.class).command(""+v).contains("RETURN_UNACK"));
+        ExecutorService pool=Executors.newFixedThreadPool(10);
+        try {
+            List<Future<?>> list=new ArrayList<>();
+            for(int i=0;i<20;i++) list.add(pool.submit(()->jobs09().restore(id)));
+            for(Future<?> job:list) job.get();
+        } finally {pool.shutdownNow();}
+        assertEquals(1,num("SELECT COUNT(*) FROM tb_order_return WHERE order_id=? AND state='DONE'",id));
+        assertEquals("1",redis.opsForValue().get(SECKILL_STOCK_KEY+v));
+        assertEquals("OLD:"+id,activity.reserve(v,a.id,880002));
+        context.getBean(IVoucherOrderService.class).createVoucherOrder(order(v,id,a.id));
+        long second=sale09(b,v);
+        assertNotEquals(second,id);
+        assertEquals(0,num("SELECT stock FROM tb_seckill_voucher WHERE voucher_id=?",v));
+        assertEquals("0",redis.opsForValue().get(SECKILL_STOCK_KEY+v));
+        assertFalse(context.getBean(SeckillRecovery.class).command(""+v).contains("STOCK_MISMATCH"));
+        assertTrue(change09(second,b,"cancel"));
+        redis.delete(SECKILL_STOCK_KEY+v);
+        jobs09().restore(second);
+        assertFalse(redis.hasKey(SECKILL_STOCK_KEY+v));
+        assertTrue(redis.hasKey("seckill:pause:"+v));
+        assertEquals(1,num("SELECT attempts FROM tb_order_return WHERE order_id=?",second));
+        for(int i=1;i<8;i++) jobs09().restore(second);
+        assertTrue(jobs09().retryReviewed(second));
+        assertFalse(jobs09().retryReviewed(second));
+        redis.opsForValue().set(SECKILL_STOCK_KEY+v,"0");
+        jobs09().restore(second);
+        assertEquals("1",redis.opsForValue().get(SECKILL_STOCK_KEY+v));
+    }
+
+    private Process worker09(String mode,String id) throws Exception {
+        return new ProcessBuilder(Paths.get(System.getProperty("java.home"),"bin","java.exe").toString(),
+                "-Dfile.encoding=UTF-8","-cp",System.getProperty("java.class.path"),HmdpRegressionTest.class.getName(),
+                mode,id).redirectErrorStream(true).redirectOutput(Paths.get(System.getenv("HMDP_REGRESSION_RUN_DIR"),
+                mode+".log").toFile()).start();
+    }
+
+    private void pages09() throws Exception {
+        Account a=login(275);
+        long id=ordinary09(a);
+        long v=database.queryForObject("SELECT voucher_id FROM tb_voucher_order WHERE id=?",Long.class,id);
+        database.execute("INSERT INTO tb_voucher_order(id,user_id,voucher_id,regular_request_id,pay_value,pay_deadline) "+
+                "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<205) "+
+                "SELECT 890000+n,"+a.id+","+v+",UUID(),1990,NOW()-INTERVAL 1 SECOND FROM seq");
+        String count="SELECT COUNT(*) FROM tb_voucher_order WHERE id BETWEEN 890001 AND 890205 AND status=4";
+        assertTrue(database.queryForList("EXPLAIN SELECT id,user_id FROM tb_voucher_order WHERE status=1 "+
+                "AND pay_deadline<=NOW() ORDER BY pay_deadline,id LIMIT 100").toString().contains("idx_expiry"));
+        database.execute("ALTER TABLE tb_voucher_order ADD CONSTRAINT stuck CHECK(id<>890002 OR status<>4)");
+        try {
+            jobs09().expire();
+            assertEquals(204,num(count));
+        } finally {database.execute("ALTER TABLE tb_voucher_order DROP CHECK stuck");}
+        Process worker=worker09("scan09","0");
+        try {
+            await(()->num(count)==205 || !worker.isAlive(),60);
+            assertEquals(205,num(count));
+        } finally {worker.destroyForcibly();assertTrue(worker.waitFor(10,TimeUnit.SECONDS));}
+        assertEquals(0,num("SELECT COUNT(*) FROM tb_order_return WHERE order_id BETWEEN 890001 AND 890205"));
+    }
+
+    private void migration09() throws Exception {
+        String sql=new String(Files.readAllBytes(new ClassPathResource("db/t09-migrate.sql").getFile().toPath()),"UTF-8")
+                .replace("tb_voucher_order","trial09").replace("tb_order_return","trial_returns")
+                .replace("tb_mock_payment","trial_pay");
+        database.execute("CREATE TABLE trial09 LIKE tb_voucher_order");
+        database.execute("ALTER TABLE trial09 DROP INDEX idx_expiry,DROP pay_deadline,DROP close_time,DROP close_reason");
+        database.execute("INSERT INTO trial09(id,user_id,voucher_id,status,pay_value,regular_request_id) VALUES "+
+                "(1,1,1,1,99,UUID()),(2,2,2,2,NULL,NULL)");
+        Runnable migrate=()->transaction.executeWithoutResult(tx->{
+            for(String part:sql.split(";")) if(!part.trim().isEmpty()) database.execute(part);
+        });
+        migrate.run();
+        migrate.run();
+        assertEquals(2,num("SELECT COUNT(*) FROM trial09 WHERE pay_deadline IS NULL AND id=status "+
+                "AND ((id=1 AND pay_value=99) OR (id=2 AND pay_value IS NULL))"));
+        database.execute("ALTER TABLE trial09 MODIFY close_reason INT");
+        assertThrows(org.springframework.dao.DataAccessException.class,migrate::run);
+    }
+
+    private int num(String sql,Object... args) {
+        return database.queryForObject(sql,Integer.class,args);
+    }
+
+    private long ordinary09(Account a) {
+        long voucher=success(request(HttpMethod.POST,"/voucher",merchant,normal(1,"T09 regular"))).asLong();
+        return success(request(HttpMethod.POST,"/voucher-order/regular/"+voucher,a,
+                json.createObjectNode().put("requestId",java.util.UUID.randomUUID().toString()))).asLong();
+    }
+
+    private boolean change09(long id, Account a, String action) {
+        return request(HttpMethod.POST,"/voucher-order/"+id+"/"+action,a,null).getBody().path("success").asBoolean();
+    }
+
+    private long sale09(Account a,long v) throws Exception {
+        long id=success(reserve(v,a)).asLong();
+        await(()->num("SELECT COUNT(*) FROM tb_voucher_order WHERE id=?",id)==1,15);
+        return id;
+    }
+
+    private void race09() throws Exception {
+        Account a=login(270), b=login(271);
+        java.util.concurrent.ExecutorService pool=java.util.concurrent.Executors.newFixedThreadPool(20);
+        try {
+            for(boolean flash:new boolean[]{false,true}) for(int mode=0;mode<3;mode++) {
+                long v=flash?addVoucher("T09 race"):0;
+                long id=flash?sale09(a,v):ordinary09(a);
+                String path="/voucher-order/"+id;
+                assertEquals(900,num("SELECT TIMESTAMPDIFF(SECOND,create_time,pay_deadline) FROM tb_voucher_order WHERE id=?",id));
+                int price=flash?100:1990;
+                if(flash) {
+                    database.update("UPDATE tb_voucher SET pay_value=101 WHERE id=?",v);
+                    activity.close(v);
+                }
+                assertEquals(price,get(path,a).path("payValue").asInt());
+                for(String action:new String[]{"pay","cancel"}) {
+                    assertEquals(401,request(HttpMethod.POST,path+"/"+action,null,null).getStatusCodeValue());
+                    expectFailure(request(HttpMethod.POST,path+"/"+action,b,null),"不可见");
+                    expectFailure(request(HttpMethod.POST,path+"/"+action,a,json.createObjectNode().put("amount",1)),"参数");
+                    expectFailure(request(HttpMethod.POST,path+"/"+action+"?userId=1",a,null),"参数");
+                }
+                List<Future<Boolean>> work=new java.util.ArrayList<>();
+                java.util.concurrent.CountDownLatch gate=new java.util.concurrent.CountDownLatch(1);
+                for(int i=0;i<20;i++) {
+                    String action=(mode==0 || mode==2 && i%2==0)?"pay":"cancel";
+                    work.add(pool.submit(()->{gate.await();return change09(id,a,action);}));
+                }
+                gate.countDown();
+                int successes=0;
+                for(Future<Boolean> result:work) if(result.get()) successes++;
+                assertEquals(mode==2?10:20,successes);
+                int status=num("SELECT status+0 FROM tb_voucher_order WHERE id=?",id);
+                assertTrue(mode==0?status==2:mode==1?status==4:status==2 || status==4);
+                assertEquals(status==2?1:0,num("SELECT COUNT(*) FROM tb_mock_payment WHERE order_id=? AND amount=? AND state='PAID'",id,price));
+                assertEquals(flash && status==4?1:0,num("SELECT COUNT(*) FROM tb_order_return WHERE order_id=?",id));
+                jobs09().sync();
+                if(flash) {
+                    int stock=status==2?4:5;
+                    assertEquals(stock,num("SELECT stock FROM tb_seckill_voucher WHERE voucher_id=?",v));
+                    assertEquals(""+stock,redis.opsForValue().get(SECKILL_STOCK_KEY+v));
+                    assertFalse(reserve(v,b).getBody().path("success").asBoolean());
+                }
+            }
+        } finally { pool.shutdownNow(); }
+    }
+
+    private com.hmdp.service.impl.OrderJobs jobs09() {
+        return context.getBean(com.hmdp.service.impl.OrderJobs.class);
     }
 
     private void migration08() throws Exception {
@@ -1035,13 +1305,22 @@ public final class HmdpRegressionTest {
     private void redisRecovery() throws Exception {
         assertEquals(1, get("/shop/1", null).path("id").asInt());
         Account owner = login(165);
+        long restored = addVoucher("T09 redis outage");
+        assertTrue(activity.reserve(restored,owner.id,880099).startsWith("NEW:"));
+        context.getBean(IVoucherOrderService.class).createVoucherOrder(order(restored,880099,owner.id));
+        assertTrue(change09(880099,owner,"cancel"));
         long active=addVoucher("T08 close outage");
         verifyRecovery("redis", "/shop/1", 5000, 15, () -> {
+            jobs09().sync();
+            assertEquals(1,num("SELECT attempts FROM tb_order_return WHERE order_id=880099"));
             voucherCreationWhileRedisIsDown();
             assertThrows(org.springframework.dao.DataAccessException.class,()->activity.close(active));
             assertEquals(1,database.queryForObject("SELECT status FROM tb_voucher WHERE id=?",Integer.class,active).intValue());
             assertOutageResponse("orders-redis",5000,()->request(HttpMethod.GET,"/voucher-order/mine",owner,null));
         });
+        jobs09().sync();
+        assertEquals("5",redis.opsForValue().get(SECKILL_STOCK_KEY+restored));
+        assertEquals(1,num("SELECT COUNT(*) FROM tb_order_return WHERE order_id=880099 AND state='DONE'"));
         activity.close(active);
         assertEquals("待初始化",get("/merchant/shops/1/vouchers",merchant).get(0).path("saleStatus").asText());
         activity.initialize(outageId);
@@ -1131,7 +1410,11 @@ public final class HmdpRegressionTest {
             LocalDateTime start = LocalDateTime.now().plusHours(offset);
             long id = success(request(HttpMethod.POST, "/voucher/seckill", merchant, voucherBody("T03 window")
                     .put("beginTime",start.toString()).put("endTime",(offset<0 ? LocalDateTime.now().plusSeconds(3) : start.plusHours(1)).toString()))).asLong();
-            if (offset<0) Thread.sleep(3200);
+            if (offset<0) {
+                long end=Long.parseLong(redis.opsForHash().get("seckill:activity:"+id,"end").toString());
+                await(()->redis.execute(new DefaultRedisScript<>("return tonumber(redis.call('time')[1])*1000",Long.class),
+                        java.util.Collections.emptyList())>=end,15);
+            }
             expectFailure(reserve(id,user), offset < 0 ? "活动已结束" : "活动未开始");
             assertEquals("5",redis.opsForValue().get(SECKILL_STOCK_KEY + id));
         }

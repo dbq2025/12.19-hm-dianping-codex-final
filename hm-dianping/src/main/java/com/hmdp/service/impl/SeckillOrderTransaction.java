@@ -17,6 +17,8 @@ import static com.hmdp.service.IVoucherOrderService.Rejection.*;
 @RequiredArgsConstructor
 public class SeckillOrderTransaction {
     private final JdbcTemplate db;
+    @org.springframework.beans.factory.annotation.Value("${hmdp.payment.seconds:900}")
+    private int paymentSeconds;
 
     @Transactional(rollbackFor = Exception.class)
     public Creation create(VoucherOrder order) {
@@ -30,7 +32,7 @@ public class SeckillOrderTransaction {
             return Creation.REPLAY;
         }
         if (db.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher s JOIN tb_voucher v ON v.id=s.voucher_id " +
-                "WHERE v.type=1 AND s.voucher_id=?", Integer.class, voucher) != 1) {
+                "WHERE v.type=1 AND v.pay_value BETWEEN 1 AND v.actual_value AND v.actual_value<=99999999 AND s.voucher_id=?", Integer.class, voucher) != 1) {
             throw new OrderRejected(INVALID_ACTIVITY, id);
         }
         requireOne(db.update("INSERT INTO tb_seckill_order_result(order_id,user_id,voucher_id,result) " +
@@ -40,8 +42,10 @@ public class SeckillOrderTransaction {
             throw new OrderRejected(NO_STOCK, id);
         }
         requireOne(changed);
-        requireOne(db.update("INSERT INTO tb_voucher_order(id,user_id,voucher_id,status) VALUES(?,?,?,1)",
-                id, user, voucher));
+        requireOne(db.update("INSERT INTO tb_voucher_order(id,user_id,voucher_id,status,pay_value,pay_deadline) " +
+                "SELECT ?,?,?,1,pay_value,TIMESTAMPADD(SECOND,?,NOW()) FROM tb_voucher " +
+                "WHERE id=? AND pay_value BETWEEN 1 AND actual_value AND actual_value<=99999999",
+                id, user, voucher, paymentSeconds, voucher));
         return Creation.CREATED;
     }
 

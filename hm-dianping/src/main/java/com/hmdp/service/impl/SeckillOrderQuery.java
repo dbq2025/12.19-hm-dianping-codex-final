@@ -16,7 +16,10 @@ public class SeckillOrderQuery {
     private final JdbcTemplate db;
     private static final int SIZE = 20;
     private static final String[] STATES = {"REVIEW", "UNPAID", "PAID", "USED", "CANCELLED", "REFUNDING", "REFUNDED"};
-    private static final String SELECT = "SELECT r.order_id,r.voucher_id,r.result,o.status FROM tb_seckill_order_result r " +
+    private static final String PAYMENT = ",o.pay_value,UNIX_TIMESTAMP(o.pay_deadline) deadline,UNIX_TIMESTAMP() server_now,"+
+            "(SELECT p.state FROM tb_mock_payment p WHERE p.order_id=o.id AND p.state<>'PAID' " +
+            "ORDER BY FIELD(p.state,'REVIEW','REFUND_PENDING','REFUNDED') LIMIT 1) reconciliation ";
+    private static final String SELECT = "SELECT r.order_id,r.voucher_id,r.result,o.status"+PAYMENT+"FROM tb_seckill_order_result r " +
             "LEFT JOIN tb_voucher_order o ON o.id=r.order_id AND o.user_id=r.user_id AND o.voucher_id=r.voucher_id " +
             "WHERE r.user_id=? ";
 
@@ -27,6 +30,21 @@ public class SeckillOrderQuery {
         String status;
         int type;
         Long payValue;
+        Long deadline;
+        long serverNow;
+        String reconciliation;
+
+        public boolean isActionable() {
+            return "UNPAID".equals(status) && deadline!=null && deadline>serverNow && payValue!=null
+                    && payValue>0 && payValue<=99999999;
+        }
+    }
+
+    private Item item(java.sql.ResultSet rs,String state,int type) throws java.sql.SQLException {
+        return new Item(rs.getString(1),rs.getString(2),state,type,
+                rs.getObject("pay_value")==null?null:rs.getLong("pay_value"),
+                rs.getObject("deadline")==null?null:rs.getLong("deadline"),
+                rs.getLong("server_now"),rs.getString("reconciliation"));
     }
 
     private List<Item> results(String filter, Object... params) {
@@ -38,7 +56,7 @@ public class SeckillOrderQuery {
             } else if ("CREATED".equals(rs.getString("result")) && status > 0 && status < STATES.length) {
                 state = STATES[status];
             }
-            return new Item(rs.getString("order_id"), rs.getString("voucher_id"), state,1,null);
+            return item(rs,state,1);
         }, params);
     }
 
@@ -54,17 +72,16 @@ public class SeckillOrderQuery {
                 && id.equals(redis.opsForHash().get("seckill:buyers:" + voucher, "" + user))
                 && redis.opsForHash().hasKey("seckill:delivery:" + voucher, id)
                 && !redis.opsForHash().hasKey("seckill:delivery:" + voucher, id + ":review");
-        return new Item(id, voucher, waiting ? "PROCESSING" : "REVIEW",1,null);
+        return new Item(id, voucher, waiting ? "PROCESSING" : "REVIEW",1,null,null,0,null);
     }
 
     private List<Item> regular(String filter, Object... params) {
-        return db.query("SELECT o.id,o.voucher_id,o.status,o.pay_value FROM tb_voucher_order o "+
+        return db.query("SELECT o.id,o.voucher_id,o.status"+PAYMENT+"FROM tb_voucher_order o "+
                 "JOIN tb_voucher v ON v.id=o.voucher_id AND v.type=0 WHERE o.user_id=? "+filter,
                 (rs,n) -> {
                     int status = rs.getInt(3);
-                    return new Item(rs.getString(1),rs.getString(2),
-                            status>0 && status<STATES.length ? STATES[status] : "REVIEW",
-                            0,rs.getObject(4)==null ? null : rs.getLong(4));
+                    return item(rs,status>0 && status<STATES.length ? STATES[status] : "REVIEW",
+                            0);
                 },params);
     }
 

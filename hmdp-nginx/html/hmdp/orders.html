@@ -28,10 +28,22 @@
   <p v-if="notice" role="status">{{notice}}</p>
   <article v-for="item in items" :key="item.orderId">
     <div class="row"><b>{{item.type===0?"普通券":"秒杀券"}} #{{item.voucherId}}</b><strong>{{labels[item.status]}}</strong></div>
-    <p v-if="item.type===0">成交价 {{item.payValue==null?"未记录":"¥"+(item.payValue/100).toFixed(2)}}</p>
+    <p v-if="item.payValue!=null || item.type===0">成交价 {{item.payValue==null?"未记录":"¥"+(item.payValue/100).toFixed(2)}}</p>
     <p>订单号 {{item.orderId}}</p>
     <a v-if="!id" :href="'orders.html?id=' + item.orderId">查看详情 ›</a>
-    <p v-else>{{tips[item.status]}}</p>
+    <template v-else>
+      <p v-if="tips[item.status]">{{tips[item.status]}}</p>
+      <p v-if="item.reconciliation">{{reconcile[item.reconciliation]}}</p>
+      <p v-if="!item.deadline && ['UNPAID','PAID','CANCELLED','USED','REFUNDED','REFUNDING'].includes(item.status)">历史订单仅供查看</p>
+      <template v-if="item.status==='UNPAID' && item.deadline">
+        <p v-if="left>0">剩余支付时间 {{Math.floor(left/60)}} 分 {{left%60}} 秒</p>
+        <p v-else>付款已超时，等待关单</p>
+        <div class="row" v-if="item.actionable && left>0">
+          <button id="cancel" :disabled="busy" @click="act('cancel')">取消订单</button>
+          <button id="pay" :disabled="busy" @click="act('pay')">模拟支付 ¥{{(item.payValue/100).toFixed(2)}}</button>
+        </div>
+      </template>
+    </template>
   </article>
   <button v-if="next" :disabled="busy" @click="load(next)">加载更多</button>
 </main>
@@ -43,11 +55,11 @@
   const labels = {PROCESSING:"处理中", REVIEW:"待核查", FAILED:"建单失败", UNPAID:"待付款",
     PAID:"已支付", USED:"已核销", CANCELLED:"已取消", REFUNDING:"退款中", REFUNDED:"已退款"};
   const tips = {PROCESSING:"正在确认建单结果，请勿重复提交。", REVIEW:"订单需要进一步核查，请稍后回来查看。",
-    FAILED:"本次未能建单。", UNPAID:"已成功建单，当前版本暂未开放支付。"};
+    FAILED:"本次未能建单。"};
   let timer, generation = 0;
   new Vue({
     el:"#app",
-    data:{id, labels, tips, items:[], next:null, busy:false, notice:""},
+    data:{id, labels, tips, left:0, reconcile:{REVIEW:"支付待核查",REFUND_PENDING:"迟到扣款核对中",REFUNDED:"重复或迟到扣款已模拟退回"}, items:[], next:null, busy:false, notice:""},
     created() {
       window.addEventListener("pagehide", () => {
         clearTimeout(timer);
@@ -65,6 +77,17 @@
       this.load();
     },
     methods:{
+      async act(action) {
+        if (this.busy || !this.left) return;
+        if (token !== sessionStorage.getItem("token")) return location.reload();
+        if (action==="cancel" && !confirm("确认取消？秒杀券取消后本场不能重购。")) return;
+        this.busy = true;
+        let error;
+        try { await axios.post("/voucher-order/"+id+"/"+action); }
+        catch (e) { error = typeof e==="string" ? e : "操作响应未确认，请核对订单状态"; }
+        await this.load();
+        if (error && this.items.length) this.notice = error;
+      },
       async load(before, attempt = 1) {
         clearTimeout(timer);
         if (token !== sessionStorage.getItem("token")) return location.reload();
@@ -77,6 +100,16 @@
           if (token !== sessionStorage.getItem("token")) return location.reload();
           this.items = id ? [data] : (before ? this.items.concat(data.items) : data.items);
           this.next = data.next;
+          if (id && data.status==="UNPAID" && data.deadline) {
+            const end = Date.now() + 1000*(data.deadline-data.serverNow);
+            const tick = () => {
+              this.left = Math.max(0, Math.ceil((end-Date.now())/1000));
+              if (this.left) timer = setTimeout(tick, 500);
+              else if (attempt<10 && !this.busy) timer = setTimeout(()=>this.load(null,attempt+1),2000);
+            };
+            this.left = Math.max(0,data.deadline-data.serverNow);
+            timer = setTimeout(tick,500);
+          }
           this.notice = this.items.length ? "" : "暂无订单";
           if (id && data.status === "PROCESSING") {
             if (attempt < 10) timer = setTimeout(() => this.load(null, attempt + 1), 2000);

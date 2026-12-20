@@ -179,10 +179,16 @@ public class SeckillRecovery {
         long stock=db.queryForObject("SELECT stock FROM tb_seckill_voucher WHERE voucher_id=?",Long.class,v);
         long initial=Long.parseLong((String)redis.opsForHash().get("seckill:activity:"+v,"initial"));
         long remaining=Long.parseLong(redis.opsForValue().get("seckill:stock:"+v));
-        long orders=db.queryForObject("SELECT COUNT(*) FROM tb_voucher_order WHERE voucher_id=?",Long.class,v);
+        long orders=db.queryForObject("SELECT COUNT(*) FROM tb_voucher_order WHERE voucher_id=? AND status<>4",Long.class,v);
         StringBuilder issues=new StringBuilder();
         long pending=redis.opsForZSet().size("seckill:pending:"+v)-1;
-        if (initial!=stock+orders || stock<remaining || stock-remaining>pending) issues.append(" STOCK_MISMATCH");
+        int outstanding=0;
+        for (Long id : db.queryForList("SELECT order_id FROM tb_order_return WHERE voucher_id=? AND state<>'DONE'",Long.class,v)) {
+            boolean applied=Boolean.TRUE.equals(redis.opsForSet().isMember("seckill:returned:"+v,""+id));
+            if (!applied) outstanding++;
+            issues.append(" ").append(id).append(applied?"/RETURN_UNACK":"/RETURN_PENDING");
+        }
+        if (initial!=stock+orders || stock<remaining || stock-remaining>pending+outstanding) issues.append(" STOCK_MISMATCH");
         for (String index : Arrays.asList("pending","created")) {
             for (long start=1;;start+=batch) {
                 Set<String> ids=redis.opsForZSet().range("seckill:"+index+":"+v,start,start+batch-1);

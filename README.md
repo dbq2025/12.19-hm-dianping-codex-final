@@ -31,11 +31,19 @@
 
 3. 将自行准备的 `nginx.exe` 放在 `hmdp-nginx` 下。在仓库根目录另开终端，运行 `.\hmdp-nginx\start-nginx.bat`，打开 [本地首页](http://127.0.0.1:8080/)。Nginx 将接口请求转发至 8081。结束后使用 `.\hmdp-nginx\stop-nginx.bat` 停止前端代理。
 
+## T09 模拟支付与关单
+
+新卷自动执行 [T09 迁移](hm-dianping/src/main/resources/db/t09-migrate.sql)。旧库须先核对 T02、T03、T07、T08，备份并停止旧写入者，再单独执行增量脚本。旧订单不补截止时间，仅供查询。回补产生后旧 Lua 会误判库存，勿混跑或直接降级。
+
+打开“我的订单”详情，本人可用空请求体 POST /voucher-order/{orderId}/pay 或 /cancel。模拟方式 pay_type=0，金额按订单快照（分），无真实资金。默认建单起 900 秒，截止时拒付。HMDP_PAYMENT_SECONDS 仅影响新单，请使用正整数。定时扫描默认开启，间隔 HMDP_PAYMENT_INTERVAL 默认 5000 毫秒。HMDP_PAYMENT_JOBS=false 会暂停过期扫描、库存同步和模拟退款核对，支付仍检查时限。
+
+排查时按订单号核对 tb_voucher_order、tb_mock_payment、tb_order_return，再看 seckill:returned:券号、buyers 和库存。累计 8 次未完成转 REVIEW。人工核对后可通过内部 OrderJobs.retryReviewed(orderId) 重排，暂停的活动仍须独立核查。缺键时不要直接覆盖库存。见 [T09 任务记录](docs/T09-支付与关单.md)。
+
 ## T08 商户发券与普通购买
 
 新 Compose 卷按顺序执行 [T08 增量脚本](hm-dianping/src/main/resources/db/t08-migrate.sql)。旧卷升级前先备份，检查订单表字段、索引与历史订单关联。脚本不回填历史价格，不要重跑初始化脚本。未升级时普通购买、订单列表及详情无法正常使用。
 
-绑定后从个人主页进入商户管理，选择门店发布普通券或秒杀券。表单金额单位为元，接口单位为整数分。下架保留已建订单。秒杀需按 V1 配置开启消费。普通券同步创建待付款订单，同一账号和请求号重试返回原单。支付仍待 T09。详见 [T08 任务记录](docs/T08-商户发券与普通购买.md)。
+绑定后从个人主页进入商户管理，选择门店发布普通券或秒杀券。表单金额单位为元，接口单位为整数分。下架保留已建订单。秒杀需按 V1 配置开启消费。普通券同步创建待付款订单，同一账号和请求号重试返回原单。详见 [T08 任务记录](docs/T08-商户发券与普通购买.md)。
 
 ## T07 登录与门店权限
 

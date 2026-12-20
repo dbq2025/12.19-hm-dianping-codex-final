@@ -23,6 +23,10 @@ $project = '替换为脚本输出的 Regression project'
 docker exec "${project}-redis-1" redis-cli GET login:code:13890000990
 ```
 
+## T09 验证入口
+
+从根目录执行 `pwsh -NoProfile -File ./regression/Test-Hmdp.ps1 -Browser`。新卷和模拟 T08 旧表分别演练，主测试进程关闭自动扫描以控制竞争，独立 JVM 启用定时任务验证重启补扫。仅隔离环境允许注入检查约束、停止 Redis 和终止专用子进程。证据位置和判定规则见 [T09 任务记录](../docs/T09-支付与关单.md)。
+
 ## T08 验证入口
 
 沿用 -Browser 全量命令。专用 MySQL 卷执行 T08 增量 SQL，并在试验表演练旧单迁移、重复升级和结构冲突。三档缓存和双店权限使用独立测试数据。浏览器检查发券、普通购买、详情、再次购买和下架。不要连接已有业务库。详见 [T08 任务记录](../docs/T08-商户发券与普通购买.md)。

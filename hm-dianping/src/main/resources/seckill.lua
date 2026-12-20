@@ -39,7 +39,7 @@ if op == 'check' or op == 'complete' or op == 'delivery' then
     end
     return 'OK'
 end
-local recovery = op == 'audit' or op == 'health' or op == 'release' or op == 'claim' or op == 'review' or op == 'dbfail'
+local recovery = op == 'return' or op == 'audit' or op == 'health' or op == 'release' or op == 'claim' or op == 'review' or op == 'dbfail'
 if not recovery and redis.call('exists', pause) == 1 then return 'UNAVAILABLE' end
 if redis.call('exists', legacy) == 1 then return stop() end
 local count = redis.call('exists', activity, stock, buyers, records, pending, created, delivery)
@@ -63,12 +63,28 @@ if redis.call('type',created).ok ~= 'zset' or not redis.call('zscore',created,'_
 local state, first, last, initial = unpack(redis.call('hmget',activity,'state','start','end','initial'))
 local remaining = redis.call('get',stock)
 local size = redis.call('hlen', buyers)
+local returned = 'seckill:returned:'..voucher
+local kind = redis.call('type', returned).ok
+if kind ~= 'none' and kind ~= 'set' then return stop() end
+local restored = redis.call('scard',returned)
 if not tonumber(first) or not tonumber(last) or not tonumber(initial)
     or not remaining:match('^%d+$') or tostring(tonumber(remaining)) ~= remaining
-    or tonumber(initial) - tonumber(remaining) ~= size - 1
+    or tonumber(initial) - tonumber(remaining) ~= size - 1 - restored or tonumber(remaining) > tonumber(initial)
     or redis.call('hlen', records) ~= size or redis.call('zcard', pending) + redis.call('zcard',created) ~= size + 1
     or redis.call('hget',buyers,'_') ~= '1' or redis.call('hget',records,'_') ~= '1'
     or not redis.call('zscore',pending,'_') then return stop() end
+-- Cancellation retains the buyer and the created index. Never use release here.
+if op == 'return' then
+    local time = redis.call('zscore',created,id)
+    if not time or redis.call('zscore',pending,id) or redis.call('hget',buyers,user) ~= id
+        or redis.call('hget',records,id) ~= user..':'..voucher..':'..time
+        or not redis.call('hget',delivery,id) then return stop() end
+    if redis.call('sismember',returned,id) == 1 then return 'OK' end
+    if tonumber(remaining) >= tonumber(initial) then return stop() end
+    redis.call('sadd',returned,id)
+    redis.call('incr',stock)
+    return 'OK'
+end
 if recovery then
     local clock = redis.call('time')
     local now = clock[1]*1000 + math.floor(clock[2]/1000)

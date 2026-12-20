@@ -38,6 +38,17 @@ public class VoucherOrderController {
     @Resource
     private com.hmdp.service.impl.RegularOrders regular;
 
+    @Resource
+    private com.hmdp.service.impl.OrderLifecycle lifecycle;
+
+    @PostMapping("{orderId}/{action:pay|cancel}")
+    public Result change(@PathVariable("orderId") long id, @PathVariable("action") String action,
+                         javax.servlet.http.HttpServletRequest request,
+                         @org.springframework.web.bind.annotation.RequestBody(required=false) byte[] body) {
+        if (request.getQueryString()!=null || (body!=null && body.length>0)) return Result.fail("操作参数错误");
+        return lifecycle.act(id,UserHolder.getUser().getId(),"pay".equals(action));
+    }
+
     @PostMapping("regular/{id}")
     public Result regular(@PathVariable("id") long id,
                           @org.springframework.web.bind.annotation.RequestBody com.fasterxml.jackson.databind.JsonNode body) {

@@ -12,6 +12,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 @RequiredArgsConstructor
 public class RegularOrders {
     private final JdbcTemplate db;
+    @org.springframework.beans.factory.annotation.Value("${hmdp.payment.seconds:900}")
+    private int paymentSeconds;
     private final RedisIdWorker ids;
     private final TransactionTemplate tx;
 
@@ -35,8 +37,8 @@ public class RegularOrders {
                         "AND pay_value BETWEEN 1 AND actual_value AND actual_value<=99999999 FOR UPDATE",
                         rs -> { return rs.next() ? rs.getLong(1) : null; }, voucher);
                 if (price==null) return false;
-                db.update("INSERT INTO tb_voucher_order(id,user_id,voucher_id,status,regular_request_id,pay_value) "+
-                        "VALUES(?,?,?,1,?,?)", id,user,voucher,request,price);
+                db.update("INSERT INTO tb_voucher_order(id,user_id,voucher_id,status,regular_request_id,pay_value,pay_deadline) "+
+                        "VALUES(?,?,?,1,?,?,TIMESTAMPADD(SECOND,?,NOW()))", id,user,voucher,request,price,paymentSeconds);
                 return true;
             });
             if (Boolean.TRUE.equals(created)) return Result.ok(String.valueOf(id));
