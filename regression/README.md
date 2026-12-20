@@ -23,6 +23,12 @@ $project = '替换为脚本输出的 Regression project'
 docker exec "${project}-redis-1" redis-cli GET login:code:13890000990
 ```
 
+## T12 验证入口
+
+全量回归包含两 JVM 的商铺和券列表热点请求、陈旧窗口、写入进程终止后的补偿、事务回滚及连续失败恢复。第二 JVM 使用隔离端口 18082。查看 regression.log、cache12-crash.log 和 cache12.log。
+
+快速复验连续失效失败、回滚及门店失效范围时，执行 `pwsh -NoProfile -File ./regression/Test-Hmdp.ps1 -CacheOnly`。该命令同样建立并回收独立卷，完整验收仍使用 `-Browser`。
+
 ## T10 验证入口
 
 在仓库根目录执行 `pwsh -NoProfile -File ./regression/Test-Hmdp.ps1 -Browser`。仅用隔离库。T10 覆盖迁移重放、双店鉴权、凭证轮换、两类券各 20 路并发、锁等待跨期、约束故障回滚和独立 JVM 退款补扫。浏览器测试由主测试进程驱动同一退款扫描方法，避免依赖定时器。验收查看 regression.log 和 browser.log，禁止记录凭证明文。详见 [T10 任务记录](../docs/归档/T10-核销与售后.md)。

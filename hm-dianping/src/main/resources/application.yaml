@@ -53,6 +53,5 @@ hmdp:
   cache:
     voucher-list:
       mode: mysql
-      refresh-after-write: 5s
-      expire-after-write: 10m
+      expire-after-write: 5s
       redis-ttl: 30m

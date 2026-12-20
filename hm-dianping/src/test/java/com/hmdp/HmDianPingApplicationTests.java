@@ -63,7 +63,8 @@ class HmDianPingApplicationTests {
     @Test
     void testSaveShop() throws InterruptedException {
         Shop shop = shopService.getById(1L);
-        cacheClient.setWithLogicalExpire(CACHE_SHOP_KEY + 1L, shop, 10L, TimeUnit.SECONDS);
+        cacheClient.invalidate(CACHE_SHOP_KEY + 1L);
+        cacheClient.queryWithMutex(CACHE_SHOP_KEY, 1L, Shop.class, id -> shop, 10L, TimeUnit.SECONDS);
     }
 
     @Test

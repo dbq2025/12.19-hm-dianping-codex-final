@@ -1,5 +1,6 @@
 package com.hmdp.service.impl;
 
+import com.hmdp.service.cache.CacheInvalidation;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -17,9 +18,12 @@ public class SeckillActivity {
     private final JdbcTemplate db;
     private final StringRedisTemplate redis;
     private final TransactionTemplate tx;
+    private final CacheInvalidation invalidation;
     private final DefaultRedisScript<String> script = new DefaultRedisScript<>();
 
-    public SeckillActivity(JdbcTemplate db, StringRedisTemplate redis, PlatformTransactionManager manager) {
+    public SeckillActivity(JdbcTemplate db, StringRedisTemplate redis, PlatformTransactionManager manager,
+                           CacheInvalidation invalidation) {
+        this.invalidation = invalidation;
         this.db = db;
         this.redis = redis;
         tx = new TransactionTemplate(manager);
@@ -78,8 +82,12 @@ public class SeckillActivity {
             transition(id, row, "stage");
             if (db.update("UPDATE tb_seckill_voucher SET init_state='READY' WHERE voucher_id=?", id) != 1)
                 throw new IllegalStateException("活动状态更新失败");
+            invalidateVoucher(id);
         });
-        tx.executeWithoutResult(status -> transition(id, lock(id), "open"));
+        tx.executeWithoutResult(status -> {
+            transition(id, lock(id), "open");
+            invalidateVoucher(id);
+        });
     }
 
     private void transition(long id, String[] row, String op) {
@@ -95,7 +103,22 @@ public class SeckillActivity {
                 throw new IllegalStateException("停抢未确认");
             if (!"2".equals(row[0]) && db.update("UPDATE tb_voucher SET status=2 WHERE id=? AND status=1", id) != 1)
                 throw new IllegalStateException("已停抢，需核对下架状态");
+            invalidateVoucher(id);
         });
+    }
+
+    private void invalidateVoucher(long id) {
+        long shop = db.queryForObject("SELECT shop_id FROM tb_voucher WHERE id=?", Long.class, id);
+        invalidation.record(com.hmdp.utils.RedisConstants.CACHE_VOUCHER_LIST_KEY, shop);
+    }
+
+    public boolean closeRegular(long id, long shop) {
+        return Boolean.TRUE.equals(tx.execute(status -> {
+            if (db.update("UPDATE tb_voucher SET status=2 WHERE id=? AND shop_id=? AND status=1", id, shop)==0
+                    && db.queryForObject("SELECT status FROM tb_voucher WHERE id=?", Integer.class,id)!=2) return false;
+            invalidation.record(com.hmdp.utils.RedisConstants.CACHE_VOUCHER_LIST_KEY, shop);
+            return true;
+        }));
     }
 
     public Map<String,Object> inspect(long id) {

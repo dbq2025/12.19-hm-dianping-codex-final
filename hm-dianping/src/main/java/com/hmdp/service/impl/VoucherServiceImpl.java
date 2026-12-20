@@ -9,6 +9,7 @@ import com.hmdp.mapper.VoucherMapper;
 import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherService;
 import com.hmdp.service.cache.VoucherListCacheService;
+import com.hmdp.service.cache.CacheInvalidation;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -39,6 +40,8 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
     private SeckillActivity activity;
     @Resource
     private VoucherListCacheService voucherListCacheService;
+    @Resource
+    private CacheInvalidation invalidation;
 
     @Resource
     private VoucherSales sales;
@@ -66,6 +69,7 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
     }
 
     @Override
+    @Transactional
     public void addRegularVoucher(Voucher voucher) {
         checkPublisher(voucher);
         if (voucher.getType() != null && voucher.getType() != 0) throw new IllegalArgumentException("普通券类型错误");
@@ -73,7 +77,7 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
             throw new IllegalArgumentException("普通券不能指定秒杀参数");
         voucher.setType(0).setStatus(1);
         if (!save(voucher)) throw new IllegalStateException("保存优惠券失败");
-        voucherListCacheService.invalidate(voucher.getShopId());
+        invalidation.record(com.hmdp.utils.RedisConstants.CACHE_VOUCHER_LIST_KEY, voucher.getShopId());
     }
 
     @Override
@@ -104,10 +108,10 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
 
         long id = voucher.getId();
         activity.pending(id);
+        invalidation.record(com.hmdp.utils.RedisConstants.CACHE_VOUCHER_LIST_KEY, voucher.getShopId());
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
-                voucherListCacheService.invalidate(voucher.getShopId());
                 try {
                     activity.initialize(id);
                 } catch (RuntimeException e) {

@@ -31,6 +31,12 @@
 
 3. 将自行准备的 `nginx.exe` 放在 `hmdp-nginx` 下。在仓库根目录另开终端，运行 `.\hmdp-nginx\start-nginx.bat`，打开 [本地首页](http://127.0.0.1:8080/)。Nginx 将接口请求转发至 8081。结束后使用 `.\hmdp-nginx\stop-nginx.bat` 停止前端代理。
 
+## T12 缓存一致性
+
+新卷自动执行 [T12 迁移](hm-dianping/src/main/resources/db/t12-migrate.sql)。旧卷升级需另行审批，先停止写入并备份，再核对前置迁移和旧缓存格式。新版业务写入依赖失效任务表。
+
+商铺详情和门店券列表通过令牌保护 Redis 回填。失效任务与业务写入一起提交，并在提交后执行删除，失败按任务重试。券列表保留三种查询模式，默认 MySQL，启用 Caffeine 时本地值最长保留 5 秒。详见 [T12 计划与实测](docs/T12-缓存一致性.md)。
+
 ## T11 商铺和社区
 
 新卷由 Compose 在 T10 后执行 [T11 脚本](hm-dianping/src/main/resources/db/t11-migrate.sql)。旧卷不会自动更新，缺少点赞明细表时请勿启动新版。旧库必须另行审批，先停写、备份 MySQL 与 Redis、核对 T02～T10 前置版本。禁止在旧卷使用 hmdp.sql。

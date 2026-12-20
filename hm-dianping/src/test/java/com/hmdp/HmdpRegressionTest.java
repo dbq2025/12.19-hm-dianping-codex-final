@@ -142,7 +142,8 @@ public final class HmdpRegressionTest {
         ConfigurableApplicationContext context = application.run(
                 "--server.address=127.0.0.1",
                 "--hmdp.demo.enabled=true", "--hmdp.upload.root=" + runDirectory + "/imgs",
-                "--server.port=" + (args.length == 0 ? "18081" : "0"),
+                "--server.port=" + (args.length == 0 ? "18081" : "cache12".equals(args[0]) ? "18082" : "0"),
+                "--hmdp.cache.voucher-list.mode=" + (args.length > 0 && "cache12".equals(args[0]) ? "caffeine" : "mysql"),
                 "--hmdp.seckill.consume=false",
                 "--hmdp.recovery.enabled=false","--hmdp.payment.jobs="+("serve".equals(mode) || args.length>0 && "scan09".equals(args[0])),
                 "--hmdp.recovery.delay=300","--hmdp.recovery.interval=150","--hmdp.recovery.batch=2",
@@ -157,6 +158,37 @@ public final class HmdpRegressionTest {
         );
         try (ConfigurableApplicationContext running = context) {
             assertEquals("127.0.0.1:19092",context.getEnvironment().getProperty("spring.kafka.bootstrap-servers"));
+            if (args.length==0 || "cache12".equals(args[0])) {
+                context.getBean(org.apache.ibatis.session.SqlSessionFactory.class).getConfiguration()
+                        .addInterceptor(new CacheSqlCounter(context.getBean(StringRedisTemplate.class)));
+            }
+            if (args.length > 0 && "cache12".equals(args[0])) {
+                CacheSqlCounter.enabled=true;
+                Path command=Paths.get(runDirectory,"cache12-fault");
+                long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(120);
+                while(!Files.exists(command) && System.nanoTime()<until) Thread.sleep(100);
+                if(Files.exists(command)) {
+                    StringRedisTemplate cacheRedis=context.getBean(StringRedisTemplate.class);
+                    JdbcTemplate db=context.getBean(JdbcTemplate.class);
+                    PlatformTransactionManager manager=context.getBean(PlatformTransactionManager.class);
+                    com.hmdp.utils.CacheClient broken=new com.hmdp.utils.CacheClient(cacheRedis) {
+                        @Override public void invalidate(String key) {throw new IllegalStateException("injected");}
+                    };
+                    com.hmdp.service.cache.CacheInvalidation failing=new com.hmdp.service.cache.CacheInvalidation(
+                            db,broken,context.getBean(com.hmdp.service.cache.VoucherListCacheService.class),manager);
+                    new TransactionTemplate(manager).executeWithoutResult(tx->{
+                        assertEquals(1,db.update("UPDATE tb_shop SET name='T12 committed after failure' WHERE id=1"));
+                        failing.record(CACHE_SHOP_KEY,1);
+                    });
+                    assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM tb_cache_invalidation WHERE shop_id=1 "+
+                            "AND cache_prefix=? AND attempts=1",Integer.class,CACHE_SHOP_KEY).intValue());
+                    assertTrue(Boolean.TRUE.equals(cacheRedis.hasKey(CACHE_SHOP_KEY+1)));
+                    System.out.println("T12 committed failure persisted; terminating writer");
+                    System.out.flush();
+                    Runtime.getRuntime().halt(0);
+                }
+                return;
+            }
             if (args.length>0 && "reconcile".equals(args[0]) && "test".equals(mode)) {
                 System.out.println(context.getBean(SeckillRecovery.class).command(java.util.Arrays.copyOfRange(args,1,args.length)));
                 return;
@@ -217,6 +249,17 @@ public final class HmdpRegressionTest {
     }
 
     private void run() {
+        if ("1".equals(System.getenv("HMDP_CACHE_ONLY"))) {
+            verify("T12 isolated merchant fixture",()->{
+                merchant=login(181);
+                database.update("INSERT INTO tb_shop_merchant VALUES (?,1)",merchant.id);
+            });
+            if(failed!=0) throw new AssertionError("T12 fixture failed");
+            verify("T12 targeted retry, transaction rollback and scope",this::cache12Retries);
+            System.out.printf("REGRESSION TOTAL: %d passed, %d failed%n", passed, failed);
+            if(failed!=0) throw new AssertionError("T12 targeted regression failed");
+            return;
+        }
         verify("login, code expiry, token refresh and session isolation", this::loginAndSession);
         verify("T07 code and logout", this::sessions);
         verify("daily sign-in and streak", this::signIn);
@@ -238,6 +281,9 @@ public final class HmdpRegressionTest {
         verify("T08 migration", this::migration08);
         verify("T08 cache and availability", this::cache08);
         verify("T08 rollback and off shelf", this::race08);
+        verify("T12 fenced cache rebuild and rollback", this::cache12Rebuild);
+        verify("T12 dual JVM and persistent retry", this::cache12Instances);
+        verify("T12 targeted retry, transaction rollback and scope",this::cache12Retries);
         verify("T07 upload ownership", this::uploads);
         verify("T02 migration and historical orders", orders::migration);
         verify("T02 replay, identity conflicts and termination", orders::replay);
@@ -1313,6 +1359,267 @@ public final class HmdpRegressionTest {
         } finally {config.setMode(mode);}
     }
 
+    private void cache12Rebuild() throws Exception {
+        com.hmdp.utils.CacheClient cache=context.getBean(com.hmdp.utils.CacheClient.class);
+        for (String prefix : Arrays.asList(CACHE_SHOP_KEY, CACHE_VOUCHER_LIST_KEY)) {
+            String key=prefix+999990;
+            cache.invalidate(key);
+            java.util.concurrent.atomic.AtomicInteger reads=new java.util.concurrent.atomic.AtomicInteger();
+            ExecutorService pool=Executors.newFixedThreadPool(32);
+            java.util.concurrent.CountDownLatch start=new java.util.concurrent.CountDownLatch(1);
+            try {
+                List<Future<String>> calls=new ArrayList<>();
+                for(int i=0;i<32;i++) calls.add(pool.submit(()->{
+                    start.await();
+                    return cache.load(key,()->{
+                        reads.incrementAndGet();
+                        return database.queryForObject("SELECT name FROM tb_shop WHERE id=1",String.class);
+                    },60000,1000);
+                }));
+                start.countDown();
+                String value=calls.get(0).get(10,TimeUnit.SECONDS);
+                for(Future<String> call:calls) assertEquals(value,call.get(10,TimeUnit.SECONDS));
+                assertEquals(1,reads.get());
+                System.out.println("T12 "+prefix+" 32 requests SQL reads="+reads.get());
+                cache.invalidate(key);
+                java.util.concurrent.CountDownLatch loaded=new java.util.concurrent.CountDownLatch(1);
+                java.util.concurrent.CountDownLatch resume=new java.util.concurrent.CountDownLatch(1);
+                Future<String> old=pool.submit(()->cache.load(key,()->{
+                    loaded.countDown();
+                    try { resume.await(); } catch(InterruptedException e) {throw new IllegalStateException(e);}
+                    return "old";
+                },60000,1000));
+                assertTrue(loaded.await(3,TimeUnit.SECONDS));
+                cache.invalidate(key);
+                assertEquals("new",cache.load(key,()->"new",60000,1000));
+                resume.countDown();
+                assertEquals("new",old.get(5,TimeUnit.SECONDS));
+                assertEquals("new",redis.opsForValue().get(key));
+                cache.invalidate(key);
+                String lock=com.hmdp.utils.CacheClient.lockKey(key);
+                assertThrows(IllegalStateException.class,()->cache.load(key,()->{
+                    throw new IllegalStateException("source failed");
+                },60000,1000));
+                assertFalse(redis.hasKey(lock));
+                redis.opsForValue().set(lock,"another-owner",10,TimeUnit.SECONDS);
+                assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                        ()->cache.load(key,()->{throw new AssertionError("unexpected DB read");},60000,1000));
+                assertEquals("another-owner",redis.opsForValue().get(lock));
+                cache.invalidate(key);
+                java.util.concurrent.CountDownLatch leaseRead=new java.util.concurrent.CountDownLatch(1);
+                java.util.concurrent.CountDownLatch leaseResume=new java.util.concurrent.CountDownLatch(1);
+                Future<String> expired=pool.submit(()->cache.load(key,()->{
+                    leaseRead.countDown();
+                    try {leaseResume.await();} catch(InterruptedException e){throw new IllegalStateException(e);}
+                    return "expired";
+                },60000,1000));
+                assertTrue(leaseRead.await(3,TimeUnit.SECONDS));
+                redis.expire(lock,1,TimeUnit.MILLISECONDS);
+                await(()->!redis.hasKey(lock),2);
+                assertTrue(Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(lock,"new-owner",10,TimeUnit.SECONDS)));
+                redis.opsForValue().set(key,"fresh");
+                leaseResume.countDown();
+                assertEquals("fresh",expired.get(5,TimeUnit.SECONDS));
+                assertEquals("new-owner",redis.opsForValue().get(lock));
+                assertEquals("fresh",redis.opsForValue().get(key));
+                cache.invalidate(key);
+            } finally {pool.shutdownNow();}
+        }
+        com.hmdp.service.cache.CacheInvalidation invalidation=context.getBean(com.hmdp.service.cache.CacheInvalidation.class);
+        String key=CACHE_SHOP_KEY+999990;
+        redis.opsForValue().set(key,"old");
+        transaction.executeWithoutResult(tx->{
+            invalidation.record(CACHE_SHOP_KEY,999990);
+            tx.setRollbackOnly();
+        });
+        assertEquals("old",redis.opsForValue().get(key));
+        assertEquals(0,num("SELECT COUNT(*) FROM tb_cache_invalidation WHERE shop_id=999990"));
+        redis.delete(key);
+    }
+
+    private void cache12Retries() throws Exception {
+        com.hmdp.service.cache.CacheInvalidation invalidation=context.getBean(com.hmdp.service.cache.CacheInvalidation.class);
+        com.hmdp.utils.CacheClient real=context.getBean(com.hmdp.utils.CacheClient.class);
+        String key=CACHE_SHOP_KEY+1, otherKey=CACHE_SHOP_KEY+2;
+        String original=get("/shop/1",null).path("name").asText();
+        get("/shop/2",null);
+        String cached=redis.opsForValue().get(key), otherCached=redis.opsForValue().get(otherKey);
+        database.execute("ALTER TABLE tb_cache_invalidation ADD CONSTRAINT t12_rollback CHECK (shop_id<>1)");
+        try {
+            assertFalse(request(HttpMethod.PUT,"/shop",merchant,json.createObjectNode().put("id",1)
+                    .put("name","T12 rollback")).getBody().path("success").asBoolean());
+            assertEquals(original,database.queryForObject("SELECT name FROM tb_shop WHERE id=1",String.class));
+            assertEquals(cached,redis.opsForValue().get(key));
+        } finally {database.execute("ALTER TABLE tb_cache_invalidation DROP CHECK t12_rollback");}
+
+        long vanished=999991;
+        database.update("INSERT INTO tb_shop(id,name,type_id,images,address,x,y,sold,comments,score) "+
+                "VALUES (?,?,1,'','fixture',120,30,0,0,50)",vanished,"T12 zero row");
+        database.update("INSERT INTO tb_shop_merchant VALUES (?,?)",merchant.id,vanished);
+        String vanishedKey=CACHE_SHOP_KEY+vanished;
+        get("/shop/"+vanished,null);
+        String beforeDelete=redis.opsForValue().get(vanishedKey);
+        ExecutorService pool=Executors.newSingleThreadExecutor();
+        try {
+            Future<ResponseEntity<JsonNode>> changed=transaction.execute(tx->{
+                database.queryForObject("SELECT id FROM tb_shop WHERE id=? FOR UPDATE",Long.class,vanished);
+                Future<ResponseEntity<JsonNode>> pending=pool.submit(()->request(HttpMethod.PUT,"/shop",merchant,
+                        json.createObjectNode().put("id",vanished).put("name","T12 zero rows update")));
+                try {
+                    await(()->num("SELECT COUNT(*) FROM information_schema.processlist WHERE id<>CONNECTION_ID() "+
+                            "AND info LIKE 'UPDATE tb_shop%T12 zero rows update%'")>0,2);
+                } catch(InterruptedException e) {throw new IllegalStateException(e);}
+                database.update("DELETE FROM tb_shop WHERE id=?",vanished);
+                return pending;
+            });
+            expectFailure(changed.get(5,TimeUnit.SECONDS),"更新失败");
+            assertEquals(beforeDelete,redis.opsForValue().get(vanishedKey));
+            assertEquals(0,num("SELECT COUNT(*) FROM tb_cache_invalidation WHERE shop_id=?",vanished));
+        } finally {
+            pool.shutdownNow();
+            database.update("DELETE FROM tb_shop_merchant WHERE shop_id=?",vanished);
+            database.update("DELETE FROM tb_shop WHERE id=?",vanished);
+            real.invalidate(vanishedKey);
+        }
+
+        com.hmdp.utils.CacheClient broken=new com.hmdp.utils.CacheClient(redis) {
+            @Override public void invalidate(String target) {
+                if(key.equals(target)) throw new IllegalStateException("injected repeated failure");
+                real.invalidate(target);
+            }
+        };
+        ReflectionTestUtils.setField(invalidation,"cache",broken);
+        try {
+            for(String name:Arrays.asList("T12 retry first","T12 retry second"))
+                success(request(HttpMethod.PUT,"/shop",merchant,json.createObjectNode().put("id",1).put("name",name)));
+            assertEquals("T12 retry second",database.queryForObject("SELECT name FROM tb_shop WHERE id=1",String.class));
+            assertEquals(cached,redis.opsForValue().get(key));
+            await(()->num("SELECT COUNT(*) FROM tb_cache_invalidation WHERE cache_prefix=? AND shop_id=1 AND attempts>=3",
+                    CACHE_SHOP_KEY)==2,10);
+            List<Map<String,Object>> tasks=database.queryForList("SELECT attempts,TIMESTAMPDIFF(MICROSECOND,NOW(3),next_attempt)/1000 AS remainingMs "+
+                    "FROM tb_cache_invalidation WHERE cache_prefix=? AND shop_id=1",CACHE_SHOP_KEY);
+            assertEquals(2,tasks.size());
+            for(Map<String,Object> task:tasks) {
+                assertTrue(((Number)task.get("attempts")).intValue()>=3);
+                assertTrue(((Number)task.get("remainingMs")).longValue()>0);
+            }
+            System.out.println("T12 consecutive failure tasks="+tasks);
+        } finally {ReflectionTestUtils.setField(invalidation,"cache",real);}
+        await(()->num("SELECT COUNT(*) FROM tb_cache_invalidation WHERE cache_prefix=? AND shop_id=1",CACHE_SHOP_KEY)==0,8);
+        assertEquals("T12 retry second",get("/shop/1",null).path("name").asText());
+        assertEquals(otherCached,redis.opsForValue().get(otherKey));
+        success(request(HttpMethod.PUT,"/shop",merchant,json.createObjectNode().put("id",1).put("name",original)));
+        com.hmdp.config.VoucherCacheProperties config=context.getBean(com.hmdp.config.VoucherCacheProperties.class);
+        String mode=config.getMode();
+        try {
+            config.setMode("redis");
+            get("/voucher/list/1",null);
+            get("/voucher/list/2",null);
+            String unaffected=redis.opsForValue().get(CACHE_VOUCHER_LIST_KEY+2);
+            assertNotNull(unaffected);
+            long id=success(request(HttpMethod.POST,"/voucher",merchant,normal(1,"T12 isolated voucher"))).asLong();
+            assertTrue(ids(get("/voucher/list/1",null)).contains(id));
+            assertEquals(unaffected,redis.opsForValue().get(CACHE_VOUCHER_LIST_KEY+2));
+            success(request(HttpMethod.PUT,"/merchant/vouchers/"+id+"/off-shelf",merchant,null));
+            assertFalse(ids(get("/voucher/list/1",null)).contains(id));
+            assertEquals(unaffected,redis.opsForValue().get(CACHE_VOUCHER_LIST_KEY+2));
+            long sale=addVoucher("T12 activity retry");
+            assertTrue(ids(get("/voucher/list/1",null)).contains(sale));
+            assertTrue(redis.hasKey(CACHE_VOUCHER_LIST_KEY+1));
+            redis.opsForHash().put(SeckillActivity.keys(sale).get(0),"state","STAGED");
+            activity.initialize(sale);
+            assertFalse(redis.hasKey(CACHE_VOUCHER_LIST_KEY+1));
+            assertTrue(ids(get("/voucher/list/1",null)).contains(sale));
+            success(request(HttpMethod.PUT,"/merchant/vouchers/"+sale+"/off-shelf",merchant,null));
+            assertFalse(redis.hasKey(CACHE_VOUCHER_LIST_KEY+1));
+            assertFalse(ids(get("/voucher/list/1",null)).contains(sale));
+            assertEquals(unaffected,redis.opsForValue().get(CACHE_VOUCHER_LIST_KEY+2));
+        } finally {config.setMode(mode);}
+    }
+
+    private void cache12Instances() throws Exception {
+        Process child=worker09("cache12","unused");
+        com.hmdp.config.VoucherCacheProperties config=context.getBean(com.hmdp.config.VoucherCacheProperties.class);
+        String mode=config.getMode();
+        try {
+            TestRestTemplate other=client(1500);
+            String url="http://127.0.0.1:18082/voucher/list/1";
+            await(()->{
+                try { return other.getForObject(url,JsonNode.class).path("success").asBoolean(); }
+                catch(RuntimeException e) {return false;}
+            },45);
+            config.setMode("caffeine");
+            // A and B execute the same normal HTTP endpoints against a cold L2 key.
+            CacheSqlCounter.enabled=true;
+            for(String kind:Arrays.asList("shop","voucher")) {
+                String counter="test:t12:"+kind+"-sql";
+                String path="shop".equals(kind)?"/shop/1":"/voucher/list/999990";
+                String key="shop".equals(kind)?CACHE_SHOP_KEY+1:CACHE_VOUCHER_LIST_KEY+999990;
+                context.getBean(com.hmdp.utils.CacheClient.class).invalidate(key);
+                redis.opsForValue().set(counter,"0");
+                ExecutorService pool=Executors.newFixedThreadPool(32);
+                java.util.concurrent.CountDownLatch start=new java.util.concurrent.CountDownLatch(1);
+                try {
+                    List<Future<JsonNode>> responses=new ArrayList<>();
+                    for(int i=0;i<32;i++){
+                        String base=i%2==0?BASE_URL:"http://127.0.0.1:18082";
+                        responses.add(pool.submit(()->{start.await();return other.getForObject(base+path,JsonNode.class);}));
+                    }
+                    start.countDown();
+                    JsonNode expected=responses.get(0).get(10,TimeUnit.SECONDS);
+                    assertTrue(expected.path("success").asBoolean());
+                    for(Future<JsonNode> response:responses) assertEquals(expected,response.get(10,TimeUnit.SECONDS));
+                    assertEquals("1",redis.opsForValue().get(counter));
+                    System.out.println("T12 dual JVM "+kind+" 32 HTTP requests mapper SQL=1");
+                } finally {pool.shutdownNow();redis.delete(counter);}
+            }
+            for(int round=0;round<3;round++){
+                get("/voucher/list/1",null);
+                other.getForObject(url,JsonNode.class);
+                long start=System.nanoTime();
+                long id=success(request(HttpMethod.POST,"/voucher",merchant,normal(1,"T12 "+round))).asLong();
+                assertTrue(ids(get("/voucher/list/1",null)).contains(id));
+                long lastOld=-1, firstNew=-1;
+                while(TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start)<6500){
+                    long elapsed=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start);
+                    boolean present=ids(other.getForObject(url,JsonNode.class).path("data")).contains(id);
+                    if(present && firstNew<0) firstNew=elapsed;
+                    if(!present) {assertEquals(-1,firstNew);lastOld=elapsed;}
+                    Thread.sleep(100);
+                }
+                System.out.println("T12 round="+round+" lastOldMs="+lastOld+" firstNewMs="+firstNew);
+                assertTrue(firstNew>=0 && firstNew<=6000);
+            }
+            // Commit with an injected deletion failure in B, then terminate it before its next retry.
+            String original=get("/shop/1",null).path("name").asText();
+            String key=CACHE_SHOP_KEY+1;
+            long failureStart=System.nanoTime();
+            Files.createFile(Paths.get(System.getenv("HMDP_REGRESSION_RUN_DIR"),"cache12-fault"));
+            assertTrue(child.waitFor(10,TimeUnit.SECONDS));
+            assertEquals(0,child.exitValue());
+            await(()->num("SELECT COUNT(*) FROM tb_cache_invalidation WHERE shop_id=1 AND cache_prefix=?",CACHE_SHOP_KEY)==0
+                    && !redis.hasKey(key),5);
+            System.out.println("T12 writer crash and retry ms="+TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-failureStart));
+            assertEquals("T12 committed after failure",get("/shop/1",null).path("name").asText());
+            Path run=Paths.get(System.getenv("HMDP_REGRESSION_RUN_DIR"));
+            Files.move(run.resolve("cache12.log"),run.resolve("cache12-crash.log"));
+            Files.delete(run.resolve("cache12-fault"));
+            child=worker09("cache12","restart");
+            await(()->{
+                try {
+                    return "T12 committed after failure".equals(other.getForObject(
+                            "http://127.0.0.1:18082/shop/1",JsonNode.class).path("data").path("name").asText());
+                } catch(RuntimeException e) {return false;}
+            },45);
+            success(request(HttpMethod.PUT,"/shop",merchant,json.createObjectNode().put("id",1).put("name",original)));
+        } finally {
+            CacheSqlCounter.enabled=false;
+            config.setMode(mode);
+            child.destroyForcibly();
+            assertTrue(child.waitFor(10,TimeUnit.SECONDS));
+        }
+    }
+
     private void race08() throws Exception {
         Account buyer=login(174);
         long id=success(request(HttpMethod.POST,"/voucher",merchant,normal(1,"T08 rollback"))).asLong();
@@ -2027,7 +2334,9 @@ public final class HmdpRegressionTest {
         assertEquals(snapshot,activity.inspect(v));
         assertEquals(start,sends.size());
         assertNull(delivery(v,"851000:retries"));
-        Thread.sleep(350);
+        DefaultRedisScript<Long> clock=new DefaultRedisScript<>(
+                "local t=redis.call('time'); return t[1]*1000+math.floor(t[2]/1000)",Long.class);
+        await(()->redis.execute(clock,Collections.emptyList())>=stamp+300,5);
         sendFault="sync";
         ExecutorService pool=Executors.newFixedThreadPool(2);
         try {

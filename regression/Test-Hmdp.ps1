@@ -1,6 +1,7 @@
 param(
     [switch]$Serve,
     [switch]$Browser,
+    [switch]$CacheOnly,
     [string]$JavaHome = 'E:\develop\jdk8\jdk8u502-b07',
     [string]$MavenWork
 )
@@ -18,7 +19,7 @@ foreach ($path in @($settings, $mavenRepository, (Join-Path $JavaHome 'bin/java.
     if (!(Test-Path -LiteralPath $path)) { throw "Missing JDK 8 or Maven cache path: $path" }
 }
 
-$ports = netstat -ano -p TCP | Select-String ':(13307|16379|19092|18081|18080)\s+\S+\s+LISTENING'
+$ports = netstat -ano -p TCP | Select-String ':(13307|16379|19092|18081|18080|18082)\s+\S+\s+LISTENING'
 if ($ports) { throw "A regression port is already in use. $ports" }
 
 $runId = (Get-Date -Format 'yyyyMMddHHmmssfff') + "-$PID"
@@ -31,9 +32,10 @@ $envFile = Join-Path $runDirectory 'test.env'
 $compose = @('compose', '-p', $project, '--env-file', $envFile,
     '-f', (Join-Path $workspace 'compose.yaml'), '-f', (Join-Path $PSScriptRoot 'compose.yaml'))
 
-if ($Browser -and $Serve) { throw 'Choose either Serve or Browser' }
+if (($Browser -and $Serve) -or ($CacheOnly -and ($Browser -or $Serve))) { throw 'Choose Serve, Browser, or CacheOnly' }
 $testEnvironment = @{
     HMDP_BROWSER_TEST = $(if ($Browser) { '1' } else { '0' })
+    HMDP_CACHE_ONLY = $(if ($CacheOnly) { '1' } else { '0' })
     JAVA_HOME = $JavaHome
     Path = "$(Join-Path $JavaHome 'bin');$env:Path"
     TEMP = Join-Path $runDirectory 'tmp'

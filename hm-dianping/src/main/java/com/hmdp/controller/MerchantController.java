@@ -2,7 +2,6 @@ package com.hmdp.controller;
 
 import com.hmdp.dto.Result;
 import com.hmdp.service.ShopAccess;
-import com.hmdp.service.cache.VoucherListCacheService;
 import com.hmdp.service.impl.SeckillActivity;
 import com.hmdp.service.impl.VoucherSales;
 import com.hmdp.utils.UserHolder;
@@ -20,7 +19,7 @@ public class MerchantController {
     private final ShopAccess access;
     private final SeckillActivity activity;
     private final VoucherSales sales;
-    private final VoucherListCacheService cache;
+
 
     private final com.hmdp.service.impl.CouponService coupons;
 
@@ -60,10 +59,7 @@ public class MerchantController {
         if (body!=null && !body.isEmpty()) return Result.fail("无需请求体");
         Map<String,Object> row=rows.get(0);
         if ("1".equals(row.get("type").toString())) activity.close(id);
-        else if (db.update("UPDATE tb_voucher SET status=2 WHERE id=? AND shop_id=? AND status=1",id,shop)==0
-                && db.queryForObject("SELECT status FROM tb_voucher WHERE id=?",Integer.class,id)!=2)
-            return Result.fail("无法下架");
-        cache.invalidate(shop);
+        else if (!activity.closeRegular(id, shop)) return Result.fail("无法下架");
         return Result.ok();
     }
 }
