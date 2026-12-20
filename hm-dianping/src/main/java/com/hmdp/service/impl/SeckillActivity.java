@@ -43,6 +43,10 @@ public class SeckillActivity {
                 "" + id, "" + time, status));
     }
 
+    String recover(long voucher, String... args) {
+        return redis.execute(script, keys(voucher), (Object[]) args);
+    }
+
     public void pending(long id) {
         if (db.update("UPDATE tb_seckill_voucher SET init_state='PENDING' WHERE voucher_id=? AND init_state='UNKNOWN'", id) != 1)
             throw new IllegalStateException("初始化状态写入失败");

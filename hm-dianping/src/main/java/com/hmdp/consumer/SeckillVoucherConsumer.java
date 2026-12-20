@@ -63,7 +63,16 @@ public class SeckillVoucherConsumer {
     public void processMessage(ConsumerRecord<String,String> record) {
         JsonNode json = validate(record.key(),record.value());
         VoucherOrder entity = verifiedOrder(record.key(),json);
-        IVoucherOrderService.Creation result = orders.createVoucherOrder(entity);
+        IVoucherOrderService.Creation result;
+        try {
+            result = orders.createVoucherOrder(entity);
+        } catch (IVoucherOrderService.OrderRejected rejected) {
+            if (rejected.reason != IVoucherOrderService.Rejection.TERMINATED) {
+                activity.update("review",entity.getVoucherId(),entity.getUserId(),entity.getId(),
+                        json.get("acceptedAt").asLong(),rejected.reason.name());
+            }
+            throw rejected;
+        }
         log.info("Seckill {} order={} partition={} offset={}",result,entity.getId(),record.partition(),record.offset());
         long time = json.get("acceptedAt").asLong();
         if (!activity.update("complete",entity.getVoucherId(),entity.getUserId(),entity.getId(),time,""))

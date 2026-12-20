@@ -45,6 +45,14 @@ public class SeckillOrderTransaction {
         return Creation.CREATED;
     }
 
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    public void terminate(VoucherOrder order, String reason) {
+        if (!alreadyCreated(order)) {
+            requireOne(db.update("INSERT INTO tb_seckill_order_result(order_id,user_id,voucher_id,result,reason) " +
+                    "VALUES(?,?,?,'TERMINATED',?)",order.getId(),order.getUserId(),order.getVoucherId(),reason));
+        }
+    }
+
     // One statement gives both sides of the comparison the same snapshot, even outside a transaction.
     public boolean alreadyCreated(VoucherOrder order) {
         Long id = order.getId();

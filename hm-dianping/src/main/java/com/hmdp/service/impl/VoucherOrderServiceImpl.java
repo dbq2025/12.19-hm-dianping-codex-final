@@ -39,10 +39,10 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Resource
     private ObjectMapper mapper;
 
-    private void delivery(long voucher, long user, long order, long time, Throwable error) {
+    private void delivery(long voucher, long user, long order, long time, String generation, Throwable error) {
         String state = error == null ? "SENT" : "FAILED:" + error.getClass().getSimpleName();
         try {
-            if (!activity.update("delivery",voucher,user,order,time,state))
+            if ("MISMATCH".equals(activity.recover(voucher,"delivery",""+voucher,""+user,""+order,""+time,state,generation)))
                 log.warn("Delivery mismatch order={}",order);
         } catch (RuntimeException unavailable) {
             log.warn("Delivery status unavailable order={} state={}",order,state);
@@ -60,17 +60,21 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         if ("ENDED".equals(result)) return Result.fail("活动已结束");
         if (result == null || !result.startsWith("NEW:")) return Result.fail("秒杀库存暂不可用");
         long time = Long.parseLong(result.substring(4));
+        publish(voucherId,userId,orderId,time,"0");
+        return Result.ok(orderId);
+    }
+
+    public void publish(Long voucherId, Long userId, long orderId, long time, String generation) {
         String key = Long.toString(orderId);
         String message = mapper.createObjectNode().put("version",1).put("orderId",key)
                 .put("userId",userId.toString()).put("voucherId",voucherId.toString()).put("acceptedAt",time).toString();
         try {
             kafkaTemplate.send(SeckillVoucherConsumer.TOPIC,key,message).addCallback(
-                    sent -> delivery(voucherId,userId,orderId,time,null),
-                    error -> delivery(voucherId,userId,orderId,time,error));
+                    sent -> delivery(voucherId,userId,orderId,time,generation,null),
+                    error -> delivery(voucherId,userId,orderId,time,generation,error));
         } catch (RuntimeException error) {
-            delivery(voucherId,userId,orderId,time,error);
+            delivery(voucherId,userId,orderId,time,generation,error);
         }
-        return Result.ok(orderId);
     }
 
     @Override
