@@ -1,6 +1,6 @@
 package com.hmdp.controller;
 
-
+import com.hmdp.utils.PublicAccess;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hmdp.dto.Result;
 import com.hmdp.dto.UserDTO;
@@ -49,6 +49,7 @@ public class BlogController {
         return Result.ok(records);
     }
 
+    @PublicAccess
     @GetMapping("/hot")
     public Result queryHotBlog(@RequestParam(value = "current", defaultValue = "1") Integer current) {
         return blogService.queryHotBlog(current);

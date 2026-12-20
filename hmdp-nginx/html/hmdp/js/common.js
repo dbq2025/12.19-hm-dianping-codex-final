@@ -7,11 +7,11 @@ axios.defaults.timeout = 2000;
 let token = sessionStorage.getItem("token");
 axios.interceptors.request.use(
   config => {
+    const token = sessionStorage.getItem("token");
     if(token) config.headers['authorization'] = token
     return config
   },
   error => {
-    console.log(error)
     return Promise.reject(error)
   }
 )
@@ -23,15 +23,17 @@ axios.interceptors.response.use(function (response) {
   return response.data;
 }, function (error) {
   // 一般是服务端异常或者网络异常
-  console.log(error)
   if(error.response && error.response.status == 401){
+    sessionStorage.removeItem("token");
+    sessionStorage.removeItem("userInfo");
     // 未登录，跳转
     setTimeout(() => {
       location.href = "/login.html"
     }, 200);
     return Promise.reject("请先登录");
   }
-  return Promise.reject("服务器异常");
+  if(error.response && error.response.status === 413) return Promise.reject("图片不能超过 2 MiB");
+  return Promise.reject(error.response?.data?.errorMsg || "服务器异常");
 });
 axios.defaults.paramsSerializer = function(params) {
   let p = "";

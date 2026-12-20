@@ -1,6 +1,6 @@
 package com.hmdp.controller;
 
-
+import com.hmdp.utils.PublicAccess;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hmdp.dto.Result;
@@ -8,7 +8,9 @@ import com.hmdp.entity.Shop;
 import com.hmdp.limiter.annotation.RateLimiter;
 import com.hmdp.service.IShopService;
 import com.hmdp.utils.SystemConstants;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 
 import javax.annotation.Resource;
 
@@ -31,22 +33,15 @@ public class ShopController {
      * @param id 商铺id
      * @return 商铺详情数据
      */
+    @PublicAccess
     @GetMapping("/{id}")
     public Result queryShopById(@PathVariable("id") Long id) {
         return shopService.queryById(id);
     }
 
-    /**
-     * 新增商铺信息
-     * @param shop 商铺数据
-     * @return 商铺id
-     */
     @PostMapping
-    public Result saveShop(@RequestBody Shop shop) {
-        // 写入数据库
-        shopService.save(shop);
-        // 返回店铺id
-        return Result.ok(shop.getId());
+    public Result saveShop() {
+        throw new ResponseStatusException(HttpStatus.FORBIDDEN, "暂未开放自助建店");
     }
 
     /**
@@ -76,6 +71,7 @@ public class ShopController {
             message = "查询次数过多，请稍后再试",
             type = RateLimiter.LimitType.METHOD
     )
+    @PublicAccess
     @GetMapping("/of/type")
     public Result queryShopByType(
             @RequestParam("typeId") Integer typeId,
@@ -91,6 +87,7 @@ public class ShopController {
      * @param current 页码
      * @return 商铺列表
      */
+    @PublicAccess
     @GetMapping("/of/name")
     public Result queryShopByName(
             @RequestParam(value = "name", required = false) String name,

@@ -16,6 +16,8 @@
 
 # Build, editor and runtime files
 target/
+/hmdp-nginx/html/hmdp/imgs/blogs/*.png
+/hmdp-nginx/html/hmdp/imgs/blogs/*.jpg
 .idea/
 .vscode/
 *.iml

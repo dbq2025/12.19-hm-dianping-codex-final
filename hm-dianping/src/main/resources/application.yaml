@@ -1,6 +1,10 @@
 server:
   port: 8081
 spring:
+  servlet:
+    multipart:
+      max-file-size: 2MB
+      max-request-size: 3MB
   application:
     name: hmdp
   datasource:
@@ -40,7 +44,7 @@ mybatis-plus:
 
 logging:
   level:
-    com.hmdp: debug
+    com.hmdp: info
   pattern:
     dateformat: mm:ss.SSS
 

@@ -16,5 +16,7 @@ public interface IVoucherService extends IService<Voucher> {
 
     Result queryVoucherOfShop(Long shopId);
 
+    void addRegularVoucher(Voucher voucher);
+
     void addSeckillVoucher(Voucher voucher);
 }

@@ -12,13 +12,14 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static com.hmdp.utils.RedisConstants.LOGIN_USER_KEY;
-import static com.hmdp.utils.RedisConstants.LOGIN_USER_TTL;
 
 public class RefreshTokenInterceptor implements HandlerInterceptor {
 
-    private StringRedisTemplate stringRedisTemplate;
+    private final StringRedisTemplate stringRedisTemplate;
+    private final long minutes;
 
-    public RefreshTokenInterceptor(StringRedisTemplate stringRedisTemplate) {
+    public RefreshTokenInterceptor(StringRedisTemplate stringRedisTemplate, long minutes) {
+        this.minutes = minutes;
         this.stringRedisTemplate = stringRedisTemplate;
     }
 
@@ -38,10 +39,10 @@ public class RefreshTokenInterceptor implements HandlerInterceptor {
         }
         // 5.将查询到的hash数据转为UserDTO
         UserDTO userDTO = BeanUtil.fillBeanWithMap(userMap, new UserDTO(), false);
-        // 6.存在，保存用户信息到 ThreadLocal
-        UserHolder.saveUser(userDTO);
-        // 7.刷新token有效期
-        stringRedisTemplate.expire(key, LOGIN_USER_TTL, TimeUnit.MINUTES);
+        // 退出或过期与本次读取竞争时，不再装载已失效的会话。
+        if (Boolean.TRUE.equals(stringRedisTemplate.expire(key, minutes, TimeUnit.MINUTES))) {
+            UserHolder.saveUser(userDTO);
+        }
         // 8.放行
         return true;
     }

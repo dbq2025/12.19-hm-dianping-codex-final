@@ -2,6 +2,7 @@ package com.hmdp.service.impl;
 
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
+import com.hmdp.service.ShopAccess;
 import com.hmdp.entity.SeckillVoucher;
 import com.hmdp.entity.Voucher;
 import com.hmdp.mapper.VoucherMapper;
@@ -30,6 +31,9 @@ import java.util.List;
 public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> implements IVoucherService {
 
     @Resource
+    private ShopAccess shopAccess;
+
+    @Resource
     private ISeckillVoucherService seckillVoucherService;
     @Resource
     private SeckillActivity activity;
@@ -44,9 +48,25 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
         return Result.ok(vouchers);
     }
 
+    private void checkPublisher(Voucher voucher) {
+        shopAccess.requireOwner(voucher.getShopId());
+        if (voucher.getId() != null || voucher.getCreateTime() != null || voucher.getUpdateTime() != null) {
+            throw new IllegalArgumentException("不能指定系统字段");
+        }
+    }
+
+    @Override
+    public void addRegularVoucher(Voucher voucher) {
+        checkPublisher(voucher);
+        if (voucher.getType() != null && voucher.getType() != 0) throw new IllegalArgumentException("普通券类型错误");
+        voucher.setType(0).setStatus(1);
+        if (!save(voucher)) throw new IllegalStateException("保存优惠券失败");
+    }
+
     @Override
     @Transactional
     public void addSeckillVoucher(Voucher voucher) {
+        checkPublisher(voucher);
         if (!Integer.valueOf(1).equals(voucher.getType()) || voucher.getStock() == null || voucher.getStock() <= 0
                 || voucher.getBeginTime() == null || voucher.getEndTime() == null
                 || !voucher.getBeginTime().withNano(0).isBefore(voucher.getEndTime().withNano(0)))
