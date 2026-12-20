@@ -97,7 +97,7 @@
     },
     methods: {
       queryShops() {
-        axios.get("/shop/of/name?name=" + this.shopName)
+        axios.get("/shop/of/name?name=" + encodeURIComponent(this.shopName))
           .then(({data}) => this.shops = data)
           .catch(this.$message.error)
       },
@@ -106,6 +106,7 @@
         this.showDialog = false;
       },
       submitBlog() {
+        if(!this.selectedShop || !this.selectedShop.id)return this.$message.error("请先选店");
         let {...data} = this.params;
         data.images = this.fileList.join(",");
         data.shopId = this.selectedShop.id;

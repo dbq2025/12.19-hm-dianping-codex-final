@@ -33,7 +33,6 @@
         </el-input>
         <div style="text-align: center; color: #8c939d;margin: 5px 0">未注册的手机号码验证后自动创建账户</div>
         <el-button @click="login" style="width: 100%; background-color:#f63; color: #fff;">登录</el-button>
-        <div style="text-align: right; color:#333333; margin: 5px 0"><a href="/login2.html">密码登录</a></div>
       </div>
       <div class="login-radio">
         <div>
@@ -41,12 +40,7 @@
 <input type="radio" name="readed" id="readed" v-model="radio" value="1">
 <label for="readed"></label>
         </div>
-        <div>我已阅读并同意
-          <a href="javascript:void(0)">
-          《黑马点评用户服务协议》</a>、
-          <a href="javascript:void(0)">《隐私政策》</a>
-          等，接受免除或者限制责任、诉讼管辖约定等粗体标示条款
-        </div>
+        <label for="readed">我了解这是本地演示，使用测试账号登录</label>
       </div>
     </div>
   </div>

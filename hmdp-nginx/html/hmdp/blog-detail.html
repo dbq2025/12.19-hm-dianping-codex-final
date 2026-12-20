@@ -27,10 +27,10 @@
   <div class="header">
     <div class="header-back-btn" @click="goBack"><i class="el-icon-arrow-left"></i></div>
     <div class="header-title"></div>
-    <div class="header-share">...</div>
+    <div class="header-share"></div>
   </div>
   <div style="height: 85%; overflow-y: scroll; overflow-x: hidden">
-    <div class="blog-info-box" ref="swiper"
+    <div class="blog-info-box" v-show="blog.images && blog.images.length" ref="swiper"
          @touchstart="moveStart"
          @touchmove="moving"
          @touchend="moveEnd">
@@ -53,7 +53,8 @@
       </div>
 
     </div>
-    <div class="blog-text" v-html="blog.content">
+    <h3 style="padding:0 16px">{{blog.title}}</h3>
+    <div class="blog-text" v-text="blog.content">
     </div>
     <div class="shop-basic">
       <div class="shop-icon">
@@ -83,53 +84,16 @@
       </div>
     </div>
     <div class="blog-divider"></div>
-    <div class="blog-comments">
-      <div class="comments-head">
-        <div>网友评价 <span>（119）</span></div>
-        <div><i class="el-icon-arrow-right"></i></div>
-      </div>
-      <div class="comment-list">
-        <div class="comment-box" v-for="i in 3" :key="i">
-          <div class="comment-icon">
-            <img
-                src="https://p0.meituan.net/userheadpicbackend/57e44d6eba01aad0d8d711788f30a126549507.jpg%4048w_48h_1e_1c_1l%7Cwatermark%3D0"
-                alt="">
-          </div>
-          <div class="comment-info">
-            <div class="comment-user">叶小乙 <span>Lv5</span></div>
-            <div style="display: flex;">
-              打分
-              <el-rate disabled v-model="4.5"></el-rate>
-            </div>
-            <div style="padding: 5px 0; font-size: 14px">
-              某平台上买的券，价格可以当工作餐吃，虽然价格便宜，但是这家店一点都没有...
-            </div>
-            <div class="comment-images">
-              <img
-                  src="https://qcloud.dpfile.com/pc/6T7MfXzx7USPIkSy7jzm40qZSmlHUF2jd-FZUL6WpjE9byagjLlrseWxnl1LcbuSGybIjx5eX6WNgCPvcASYAw.jpg"
-                  alt="">
-              <img
-                  src="https://qcloud.dpfile.com/pc/sZ5q-zgglv4VXEWU71xCFjnLM_jUHq-ylq0GKivtrz3JksWQ1f7oBWZsxm1DWgcaGybIjx5eX6WNgCPvcASYAw.jpg"
-                  alt="">
-              <img
-                  src="https://qcloud.dpfile.com/pc/xZy6W4NwuRFchlOi43DVLPFsx7KWWvPqifE1JTe_jreqdsBYA9CFkeSm2ZlF0OVmGybIjx5eX6WNgCPvcASYAw.jpg"
-                  alt="">
-              <img
-                  src="https://qcloud.dpfile.com/pc/xZy6W4NwuRFchlOi43DVLPFsx7KWWvPqifE1JTe_jreqdsBYA9CFkeSm2ZlF0OVmGybIjx5eX6WNgCPvcASYAw.jpg"
-                  alt="">
-            </div>
-            <div>
-              浏览641 &nbsp;&nbsp;&nbsp;&nbsp;评论5
-            </div>
-          </div>
-        </div>
-        <div
-            style="display: flex; justify-content: space-between;padding: 15px 0; border-top: 1px solid #f1f1f1; margin-top: 10px;">
-          <div>查看全部119条评价</div>
-          <div><i class="el-icon-arrow-right"></i></div>
-        </div>
-      </div>
-    </div>
+    <section id="discussion" style="padding:16px 16px 90px">
+      <h3>评论 · {{blog.comments || 0}}</h3>
+      <el-input v-model="draft" maxlength="255" placeholder="写下你的评论"></el-input>
+      <el-button class="publish-comment" :disabled="busy || !draft.trim()" @click="postComment">发布评论</el-button>
+      <article v-for="c in entries" :key="c.id" style="padding:12px 0;border-bottom:1px solid #eee;overflow-wrap:anywhere">
+        <strong>{{c.name}}</strong> {{c.content}}
+        <el-button v-if="c.mine" type="text" :disabled="busy" @click="removeComment(c.id)">删除</el-button>
+      </article>
+      <el-button v-if="more" :disabled="busy" @click="comments(false)">更多评论</el-button>
+    </section>
     <div class="blog-divider"></div>
   </div>
   <div class="foot">
@@ -144,7 +108,7 @@
     <div style="width: 40%">
     </div>
     <div class="foot-box">
-      <div class="foot-view"><i class="el-icon-chat-square"></i></div>
+      <div class="foot-view"><i class="el-icon-chat-square" @click="scrollComments"></i></div>
     </div>
   </div>
 </div>
@@ -163,7 +127,7 @@
     el: "#app",
     data: {
       util,
-      blog: {},
+      blog: {}, draft:"", entries:[], busy:false, more:false, next:null,
       shop: {},
       likes: [],
       user: {}, // 登录用户
@@ -189,6 +153,29 @@
       this.queryBlogById(id);
     },
     methods: {
+      scrollComments(){ document.getElementById("discussion").scrollIntoView() },
+      async comments(reset){
+        this.busy=true
+        try {
+          const {data}=await axios.get("/blog-comments",{params:{blogId:this.blog.id,beforeId:reset?undefined:this.next}})
+          this.entries=reset?data.list:this.entries.concat(data.list)
+          this.more=data.more
+          this.next=data.next
+        } catch(e){this.$message.error(e)} finally {this.busy=false}
+      },
+      postComment(){this.changeComment(()=>axios.post("/blog-comments",{blogId:this.blog.id,content:this.draft}))},
+      removeComment(id){this.changeComment(()=>axios.delete("/blog-comments/"+id))},
+      async changeComment(action){
+        if(this.busy)return
+        this.busy=true
+        try {
+          await action()
+          this.draft=""
+          const {data}=await axios.get("/blog/"+this.blog.id)
+          this.blog.comments=data.comments
+          await this.comments(true)
+        } catch(e){this.$message.error(e)} finally {this.busy=false}
+      },
       init() {
         // 获得父容器节点
         this.container = this.$refs.swiper
@@ -211,10 +198,10 @@
       queryBlogById(id) {
         axios.get("/blog/" + id)
           .then(({data}) => {
-            data.images = data.images.split(",")
+            data.images = data.images ? data.images.split(",") : []
             this.blog = data;
             this.$nextTick(this.init);
-            this.queryShopById(data.shopId)
+            this.comments(true); this.queryShopById(data.shopId)
             this.queryLikeList(id);
             this.queryLoginUser();
           })
@@ -223,7 +210,7 @@
       queryShopById(shopId) {
         axios.get("/shop/" + shopId)
           .then(({data}) => {
-            data.image = data.images.split(",")[0]
+            data.image = data.images ? data.images.split(",") : [][0]
             this.shop = data
           })
           .catch(this.$message.error)
@@ -234,11 +221,11 @@
           .catch(this.$message.error)
       },
       addLike(){
-        axios.put("/blog/like/" +this.blog.id)
+        axios.put("/blog/like/" +this.blog.id+"?liked="+!this.blog.isLike)
           .then(({data}) => {
             axios.get("/blog/" + this.blog.id)
               .then(({data}) => {
-                data.images = data.images.split(",")
+                data.images = data.images ? data.images.split(",") : []
                 this.blog = data;
                 this.queryLikeList(this.blog.id);
               })

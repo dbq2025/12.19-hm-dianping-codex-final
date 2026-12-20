@@ -45,7 +45,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.List;
+import java.util.*;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -225,6 +225,10 @@ public final class HmdpRegressionTest {
         verify("category sliding window limit and recovery", this::rateLimit);
         verify("hot blogs, text publication, detail and likes", this::blogs);
         verify("follow, common follows and unfollow", this::follows);
+        verify("T11 comments, likes and concurrency", this::community);
+        verify("T11 rollback and feed repair", this::rollback11);
+        verify("T11 migration and conflict", this::migration11);
+        verify("T11 GEO movement", this::movement11);
         verify("feed cursor across equal timestamps", this::feed);
         verify("active regular voucher in shop listing", this::regularVoucher);
         verify("T03 migration", this::migrateActivity);
@@ -491,6 +495,16 @@ public final class HmdpRegressionTest {
             redis.opsForValue().setBit(key, today.getDayOfMonth() - 1 - day, true);
         }
         assertEquals(1 + previousDays, get("/user/sign/count", account).asInt());
+        if (previousDays>0) redis.opsForValue().setBit(key,today.getDayOfMonth()-2,false);
+        assertEquals(1,get("/user/sign/count", account).asInt());
+        assertEquals(0,get("/user/sign/count",login(423)).asInt());
+        LocalDateTime first=today.plusMonths(1).withDayOfMonth(1).atStartOfDay();
+        redis.opsForValue().setBit(key,today.lengthOfMonth()-1,true);
+        redis.opsForValue().setBit(USER_SIGN_KEY+account.id+first.format(DateTimeFormatter.ofPattern(":yyyyMM")),0,true);
+        com.hmdp.dto.Result streak=ReflectionTestUtils.invokeMethod(
+                (Object) org.springframework.test.util.AopTestUtils.getUltimateTargetObject(
+                        context.getBean(com.hmdp.service.IUserService.class)),"countAt",account.id,first);
+        assertEquals(1,streak.getData());
     }
 
     private void shopCache() {
@@ -591,6 +605,156 @@ public final class HmdpRegressionTest {
         follow(first, target, false);
         assertFalse(get("/follow/or/not/" + target.id, first).asBoolean());
         assertFalse(ids(get("/follow/common/" + second.id, first)).contains(target.id));
+    }
+
+    private void race11(java.util.function.IntConsumer action) throws Exception {
+        ExecutorService pool=Executors.newFixedThreadPool(20);
+        java.util.concurrent.CyclicBarrier gate=new java.util.concurrent.CyclicBarrier(20);
+        List<Future<?>> jobs=new ArrayList<>();
+        try {
+            for(int i=0;i<20;i++){
+                int index=i;
+                jobs.add(pool.submit(()->{gate.await(10,java.util.concurrent.TimeUnit.SECONDS);action.accept(index);return null;}));
+            }
+            for(Future<?> job:jobs) job.get(30,java.util.concurrent.TimeUnit.SECONDS);
+        } finally {pool.shutdownNow();}
+    }
+
+    private void community() throws Exception {
+        List<Account> users=new ArrayList<>();
+        for(int i=400;i<420;i++) users.add(login(i));
+        Account a=users.get(0), b=users.get(1);
+        long id=publish(a,"T11 comments");
+        String like="/blog/like/"+id;
+        for(boolean target:new boolean[]{true,false}){
+            race11(i->success(request(HttpMethod.PUT,like+"?liked="+target,b,null)));
+            assertEquals(target?1:0,num("select liked from tb_blog where id=?",id));
+            assertEquals(target?1:0,num("select count(*) from tb_blog_like where blog_id=?",id));
+        }
+        race11(i->success(request(HttpMethod.PUT,like,b,null)));
+        assertEquals(0,num("select liked from tb_blog where id=?",id));
+        race11(i->success(request(HttpMethod.PUT,like+"?liked=true",users.get(i),null)));
+        assertEquals(20,num("select liked from tb_blog where id=?",id));
+        assertEquals(20,num("select count(*) from tb_blog_like where blog_id=?",id));
+        assertEquals(5,get("/blog/likes/"+id,a).size());
+        race11(i->follow(b,a,true));
+        assertEquals(1,num("select count(*) from tb_follow where user_id=? and follow_user_id=?",b.id,a.id));
+        String path="/blog-comments";
+        ObjectNode body=json.createObjectNode().put("blogId",id).put("userId",a.id);
+        for(String bad:new String[]{"  ",String.join("",Collections.nCopies(256,"x"))})
+            assertFalse(request(HttpMethod.POST,path,b,body.put("content",bad)).getBody().path("success").asBoolean());
+        List<Long> expected=new ArrayList<>();
+        for(int i=0;i<23;i++) expected.add(success(request(HttpMethod.POST,path,b,body.put("content","review "+i))).asLong());
+        Collections.reverse(expected);
+        String query=path+"?blogId="+id;
+        List<Long> result=new ArrayList<>();
+        for(int size:new int[]{10,10,3}){
+            JsonNode page=get(query,a);
+            assertEquals(size,page.path("list").size());
+            result.addAll(ids(page.path("list")));
+            query=path+"?blogId="+id+"&beforeId="+page.path("next").asLong();
+        }
+        assertEquals(expected,result);
+        String remove=path+"/"+expected.get(0);
+        assertFalse(request(HttpMethod.DELETE,remove,a,null).getBody().path("success").asBoolean());
+        race11(i->success(request(HttpMethod.DELETE,remove,b,null)));
+        assertEquals(22,num("select comments from tb_blog where id=?",id));
+        assertEquals(22,num("select count(*) from tb_blog_comments where blog_id=? and status=0",id));
+        JsonNode first=get(path+"?blogId="+id,a);
+        success(request(HttpMethod.POST,path,b,body.put("content","newer")));
+        success(request(HttpMethod.DELETE,path+"/"+expected.get(1),b,null));
+        JsonNode next=get(path+"?blogId="+id+"&beforeId="+first.path("next").asLong(),a);
+        assertEquals(expected.subList(11,21),ids(next.path("list")));
+        assertEquals(401,request(HttpMethod.POST,path,null,body).getStatusCodeValue());
+        follow(b,a,false);
+        long later=publish(a,"after unfollow");
+        assertNull(redis.opsForZSet().score(FEED_KEY+b.id,""+later));
+    }
+
+    private void rollback11() {
+        Account author=login(421), reader=login(422);
+        follow(reader,author,true);
+        String key=FEED_KEY+reader.id;
+        com.hmdp.dto.UserDTO current=new com.hmdp.dto.UserDTO();
+        current.setId(author.id);
+        com.hmdp.utils.UserHolder.saveUser(current);
+        long existing=publish(author,"T11 rollback target");
+        try {
+            transaction.executeWithoutResult(tx->{
+                com.hmdp.entity.Blog blog=new com.hmdp.entity.Blog();
+                blog.setTitle("T11 rolled back");
+                blog.setContent("test");
+                blog.setShopId(1L);
+                blog.setImages("");
+                context.getBean(com.hmdp.service.IBlogService.class).saveBlog(blog);
+                com.hmdp.controller.BlogCommentsController.Input input=new com.hmdp.controller.BlogCommentsController.Input();
+                input.blogId=existing;
+                input.content="rollback";
+                context.getBean(com.hmdp.controller.BlogCommentsController.class).post(input);
+                assertEquals(1,num("select comments from tb_blog where id=?",existing));
+                tx.setRollbackOnly();
+            });
+        } finally { com.hmdp.utils.UserHolder.removeUser(); }
+        assertEquals(0,num("select count(*) from tb_blog where title='T11 rolled back'"));
+        assertEquals(0,num("select count(*) from tb_blog_comments where blog_id=?",existing));
+        assertEquals(0,num("select comments from tb_blog where id=?",existing));
+        assertEquals(1L,redis.opsForZSet().zCard(key).longValue());
+
+        // Preserve the original inbox and force WRONGTYPE only for this synthetic reader.
+        ch.qos.logback.classic.Logger logger=(ch.qos.logback.classic.Logger)org.slf4j.LoggerFactory.getLogger(
+                com.hmdp.service.impl.BlogServiceImpl.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> events=
+                new ch.qos.logback.core.read.ListAppender<>();
+        events.start();
+        logger.addAppender(events);
+        redis.rename(key,key+":backup");
+        long id;
+        try {
+            redis.opsForValue().set(key,"wrong type");
+            id=publish(author,"T11 missed delivery");
+        } finally {
+            redis.rename(key+":backup",key);
+            logger.detachAppender(events);
+            events.stop();
+        }
+        String prefix="Feed 待补投 blog="+id+" recipient="+reader.id+" score=";
+        String record=events.list.stream().map(e->e.getFormattedMessage()).filter(m->m.startsWith(prefix)).findFirst().get();
+        long score=Long.parseLong(record.substring(prefix.length()));
+        assertNull(redis.opsForZSet().score(key,""+id));
+        for(int n=0;n<2;n++) redis.opsForZSet().add(key,""+id,score);
+        assertEquals(2L,redis.opsForZSet().zCard(key).longValue());
+        assertEquals(score,redis.opsForZSet().score(key,""+id).longValue());
+        assertTrue(ids(get("/blog/of/follow?lastId="+score+"&offset=0",reader).path("list")).contains(id));
+    }
+
+    private void migration11() throws Exception {
+        String sql=new String(Files.readAllBytes(new ClassPathResource("db/t11-migrate.sql").getFile().toPath()),"UTF-8");
+        Runnable migrate=()->transaction.executeWithoutResult(tx->{
+            for(String statement:sql.split(";")) if(!statement.trim().isEmpty()) database.execute(statement);
+        });
+        database.execute("alter table tb_follow drop index uk_follow_pair");
+        database.execute("alter table tb_blog_comments drop index idx_comment_page");
+        database.update("update tb_blog set liked=liked+1 where id=6");
+        try {assertThrows(org.springframework.dao.DataAccessException.class,migrate::run);}
+        finally {database.update("update tb_blog set liked=liked-1 where id=6");}
+        migrate.run();
+        migrate.run();
+        assertEquals(2,num("select count(*) from information_schema.statistics where table_schema=database() and table_name='tb_follow' and index_name='uk_follow_pair'"));
+    }
+
+    private void movement11() throws Exception {
+        Thread.sleep(5100); // isolate the existing method rate window
+        String path="/shop/of/type?typeId=9911&x=120&y=30";
+        database.update("insert into tb_shop(id,name,type_id,images,address,x,y,sold,comments,score) values(99011,'Moved',9911,'','test',120,30,0,0,50)");
+        assertEquals(1,get(path,null).size());
+        assertEquals(120,get("/shop/99011",null).path("x").asInt());
+        for(int x:new int[]{121,120}){
+            database.update("update tb_shop set x=? where id=99011",x);
+            redis.delete(Arrays.asList(SHOP_GEO_KEY+9911,"cache:shop:99011"));
+            assertEquals(x==120?1:0,get(path,null).size());
+            assertEquals(x,get("/shop/99011",null).path("x").asInt());
+            assertEquals((double)x,redis.opsForGeo().position(SHOP_GEO_KEY+9911,"99011").get(0).getX(),0.0001);
+        }
     }
 
     private void feed() {

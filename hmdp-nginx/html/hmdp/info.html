@@ -42,40 +42,33 @@
     </div>
     <div class="basic-info">
       <div class="name">{{user.nickName}}</div>
-      <span>杭州</span>
+
       <a href="merchant.html" style="color:#c43f10">商户管理 ›</a>
       <a href="orders.html" style="color:#c43f10">我的订单 ›</a>
-      <div class="edit-btn" @click="toEdit">
-        编辑资料
-      </div>
+      <button @click="sign">签到 · 本月连续 {{days}} 天</button>
     </div>
     <div class="logout-btn" @click="logout">
       退出登录
     </div>
   </div>
-  <div class="introduce">
-    <span v-if="info.introduce"></span>
-    <span v-else>添加个人简介，让大家更好的认识你 <i class="el-icon-edit"></i></span>
-  </div>
   <div class="content">
     <el-tabs v-model="activeName" @tab-click="handleClick">
       <el-tab-pane label="笔记" name="1">
-        <div v-for="b in blogs" :key="b.id" class="blog-item">
-          <div class="blog-img"><img :src="b.images.split(',')[0]" alt=""></div>
+        <div v-for="b in blogs" :key="b.id" class="blog-item" @click="toBlogDetail(b)">
+          <div class="blog-img"><img v-if="b.images" :src="b.images.split(',')[0]" alt=""></div>
           <div class="blog-info">
-            <div class="blog-title">{{b.title}}</div>
+            <div class="blog-title" @click.stop="toBlogDetail(b)">{{b.title}}</div>
             <div class="blog-liked"><img src="/imgs/thumbup.png" alt=""> {{b.liked}}</div>
             <div class="blog-comments"><i class="el-icon-chat-dot-round"></i> {{b.comments}}</div>
           </div>
         </div>
       </el-tab-pane>
-      <el-tab-pane label="评价" name="2">评价</el-tab-pane>
-      <el-tab-pane label="粉丝(0)" name="3">粉丝(0)</el-tab-pane>
-      <el-tab-pane label="关注(0)" name="4">
+      <el-tab-pane label="关注动态" name="4">
+        <button v-if="!end" :disabled="loading" @click="queryBlogsOfFollow(false)">加载更多</button>
         <div class="blog-list" @scroll="onScroll">
           <div class="blog-box" v-for="b in blogs2" :key="b.id">
-            <div class="blog-img2" @click="toBlogDetail(b)"><img :src="b.img" alt=""></div>
-            <div class="blog-title">{{b.title}}</div>
+            <div class="blog-img2" @click="toBlogDetail(b)"><img v-if="b.img" :src="b.img" alt=""></div>
+            <div class="blog-title" @click.stop="toBlogDetail(b)">{{b.title}}</div>
             <div class="blog-foot">
               <div class="blog-user-icon"><img :src="b.icon || '/imgs/icons/default-icon.png'" alt=""></div>
               <div class="blog-user-name">{{b.name}}</div>
@@ -107,7 +100,7 @@
     el: "#app",
     data: {
       user: "",
-      activeName: "1",
+      activeName: "1", days:0, loading:false, end:false, version:0,
       info: {},
       blogs: [],
       blogs2: [], // 关注的人的播客
@@ -118,7 +111,7 @@
       count: 5,
       isReachBottom: false,
     },
-    created() {
+    created() {this.countDays();
       this.queryUser();
     },
     methods: {
@@ -130,25 +123,26 @@
           .then(({data}) => this.blogs = data)
           .catch(this.$message.error)
       },
-      queryBlogsOfFollow(clear) {
-        if (clear) {
-          this.params.offset = 0;
-          this.params.minTime = new Date().getTime() + 1;
-        }
-        let {minTime, offset: os} = this.params;
-        axios.get("/blog/of/follow", {
-            params: {offset: os, lastId: minTime || new Date().getTime() + 1}
-          })
-          .then(({data}) => {
-            if (!data) {
-              return;
-            }
-            let {list, ...params} = data;
-            list.forEach(b => b.img = b.images.split(",")[0])
-            this.blogs2 = clear ? list : this.blogs2.concat(list);
-            this.params = params;
-          })
-          .catch(e => console.log(e))
+      toBlogDetail(b){location.href="/blog-detail.html?id="+b.id},
+      async sign(){try{await axios.post("/user/sign");this.countDays()}catch(e){this.$message.error(e)}},
+      countDays(){axios.get("/user/sign/count").then(({data})=>this.days=data).catch(this.$message.error)},
+      async queryBlogsOfFollow(clear) {
+        if(clear){
+          this.version++
+          this.blogs2=[]
+          this.params={minTime:Date.now()+1,offset:0}
+          this.end=false
+        } else if(this.loading || this.end)return
+        const version=this.version
+        this.loading=true
+        try{
+          const {data}=await axios.get("/blog/of/follow",{params:{lastId:this.params.minTime,offset:this.params.offset}})
+          if(version!==this.version)return
+          if(!data){this.end=true;return}
+          data.list.forEach(b=>b.img=b.images.split(",")[0])
+          this.blogs2.push(...data.list)
+          this.params={offset:data.offset,minTime:data.minTime}
+        }catch(e){this.$message.error(e)}finally{if(version===this.version)this.loading=false}
       },
       queryUser() {
         // 查询用户信息
@@ -203,7 +197,7 @@
         }
       },
       addLike(b) {
-        axios.put("/blog/like/" + b.id)
+        axios.put("/blog/like/" + b.id+"?liked="+!b.isLike)
           .then(({data}) => {
             this.queryBlogById(b);
           })
@@ -219,7 +213,7 @@
           })
           .catch(() => {
             this.$message.error
-            b.liked++;
+
           })
       },
       onScroll(e) {
@@ -227,8 +221,7 @@
         let offsetHeight = e.target.offsetHeight;
         let scrollHeight = e.target.scrollHeight;
         if (scrollTop === 0) {
-          // 到顶部了，查询一次
-          this.queryBlogsOfFollow(true);
+          return;
         } else if (scrollTop + offsetHeight + 1 > scrollHeight && !this.isReachBottom) {
           this.isReachBottom = true
           // 再次查询下一页数据

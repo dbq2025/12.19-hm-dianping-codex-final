@@ -138,10 +138,10 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
 
     @Override
     public Result signCount() {
-        // 1.获取当前登录用户
-        Long userId = UserHolder.getUser().getId();
-        // 2.获取日期
-        LocalDateTime now = LocalDateTime.now();
+        return countAt(UserHolder.getUser().getId(), LocalDateTime.now());
+    }
+
+    private Result countAt(Long userId, LocalDateTime now) {
         // 3.拼接key
         String keySuffix = now.format(DateTimeFormatter.ofPattern(":yyyyMM"));
         String key = USER_SIGN_KEY + userId + keySuffix;

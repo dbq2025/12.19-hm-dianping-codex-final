@@ -19,9 +19,9 @@
   <div class="header">
     <div class="header-back-btn" @click="goBack"><i class="el-icon-arrow-left"></i></div>
     <div class="header-title">{{typeName}}</div>
-    <div class="header-search">
+    <a href="/" class="header-search">
       <i class="el-icon-search"></i>
-    </div>
+    </a>
   </div>
   <div class="sort-bar">
     <div class="sort-item">
@@ -36,15 +36,8 @@
         </el-dropdown-menu>
       </el-dropdown>
     </div>
-    <div class="sort-item" @click="sortAndQuery('')">
-      距离 <i class="el-icon-arrow-down el-icon--right"></i>
-    </div>
-    <div class="sort-item" @click="sortAndQuery('comments')">
-      人气 <i class="el-icon-arrow-down el-icon--right"></i>
-    </div>
-    <div class="sort-item" @click="sortAndQuery('score')">
-      评分 <i class="el-icon-arrow-down el-icon--right"></i>
-    </div>
+    <button v-if="!keyword" @click="toggleNearby">{{nearby?'附近 · 杭州演示坐标':'全部分类门店'}} ⇄</button>
+    <a v-else href="/">重新搜索</a>
   </div>
   <div class="shop-list" @scroll="onScroll">
     <div class="shop-box" v-for="s in shops" :key="s.id" @click="toDetail(s.id)">
@@ -70,6 +63,8 @@
         </div>
       </div>
     </div>
+    <el-button v-if="!exhausted" :loading="loading" @click="queryShops">加载更多</el-button>
+    <p v-else-if="!shops.length">没有找到商铺</p>
   </div>
 </div>
 <script src="./js/vue.js"></script>
@@ -85,7 +80,7 @@
       util,
       isReachBottom: false,
       types: [], // 类型列表
-      shops: [], // 商店列表
+      keyword:new URLSearchParams(location.search).get("q"), nearby:true, loading:false, exhausted:false, shops: [], // 商店列表
       typeName: "",
       params:{
         typeId: 0,
@@ -98,13 +93,21 @@
     created() {
       // 获取参数
       this.params.typeId = util.getUrlParam("type");
-      this.typeName = util.getUrlParam("name");
+      this.typeName = this.keyword || util.getUrlParam("name");
       // 查询类型
       this.queryTypes();
       // 查询商店
       this.queryShops();
     },
     methods: {
+      toggleNearby(){
+        if(this.loading)return
+        this.exhausted=false
+        this.nearby=!this.nearby
+        this.params.current=1
+        this.shops=[]
+        this.queryShops()
+      },
       queryTypes() {
         axios.get("/shop-type/list")
           .then(({data}) => {
@@ -115,28 +118,22 @@
             this.$message.error(err)
           })
       },
-      queryShops() {
-        axios.get("/shop/of/type", {
-            params: this.params
-          })
-          .then(({data}) => {
-            if (!data) {
-              return
-            }
-            data.forEach(s => s.images = s.images.split(',')[0]);
-            this.shops = this.shops.concat(data);
-          })
-          .catch(err => {
-            console.log(err);
-            this.$message.error(err)
-          })
+      async queryShops() {
+        if(this.loading || this.exhausted)return
+        this.loading=true
+        try {
+          const {current,typeId}=this.params
+          const params=this.keyword ? {name:encodeURIComponent(this.keyword),current}
+            : this.nearby ? this.params : {typeId,current}
+          const {data}=await axios.get(this.keyword?"/shop/of/name":"/shop/of/type",{params})
+          this.exhausted=!data.length
+          data.forEach(s=>s.images=s.images.split(',')[0])
+          this.shops.push(...data)
+          this.params.current++
+        } catch(e){this.$message.error(e)} finally {this.loading=false}
       },
       handleCommand(t) {
         location.href = "/shop-list.html?type="+t.id+"&name="+t.name;
-      },
-      sortAndQuery(sortBy) {
-        this.params.sortBy = sortBy;
-        this.queryShops();
       },
       goBack() {
         history.back();
@@ -150,9 +147,7 @@
         let scrollHeight = e.target.scrollHeight;
         if(scrollTop + offsetHeight + 1 > scrollHeight && !this.isReachBottom){
           this.isReachBottom = true
-          console.log("触底")
-          this.params.current++
-          this.queryShops(this.params.current, 5);
+          this.queryShops();
         }else{
           this.isReachBottom = false
         }

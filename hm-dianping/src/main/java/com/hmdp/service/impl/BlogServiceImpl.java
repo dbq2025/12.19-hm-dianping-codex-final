@@ -5,6 +5,9 @@ import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationAdapter;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import com.hmdp.dto.ScrollResult;
 import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.Blog;
@@ -29,7 +32,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-import static com.hmdp.utils.RedisConstants.BLOG_LIKED_KEY;
 import static com.hmdp.utils.RedisConstants.FEED_KEY;
 
 /**
@@ -92,50 +94,34 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
             // 用户未登录，无需查询是否点赞
             return;
         }
-        Long userId = user.getId();
-        // 2.判断当前登录用户是否已经点赞
-        String key = "blog:liked:" + blog.getId();
-        Double score = stringRedisTemplate.opsForZSet().score(key, userId.toString());
-        blog.setIsLike(score != null);
+        blog.setIsLike(db.queryForObject("select count(*) from tb_blog_like where blog_id=? and user_id=?",
+                Integer.class, blog.getId(), user.getId()) > 0);
     }
 
+    @Resource
+    private JdbcTemplate db;
+
     @Override
-    public Result likeBlog(Long id) {
-        // 1.获取登录用户
-        Long userId = UserHolder.getUser().getId();
-        // 2.判断当前登录用户是否已经点赞
-        String key = BLOG_LIKED_KEY + id;
-        Double score = stringRedisTemplate.opsForZSet().score(key, userId.toString());
-        if (score == null) {
-            // 3.如果未点赞，可以点赞
-            // 3.1.数据库点赞数 + 1
-            boolean isSuccess = update().setSql("liked = liked + 1").eq("id", id).update();
-            // 3.2.保存用户到Redis的set集合  zadd key value score
-            if (isSuccess) {
-                stringRedisTemplate.opsForZSet().add(key, userId.toString(), System.currentTimeMillis());
-            }
-        } else {
-            // 4.如果已点赞，取消点赞
-            // 4.1.数据库点赞数 -1
-            boolean isSuccess = update().setSql("liked = liked - 1").eq("id", id).update();
-            // 4.2.把用户从Redis的set集合移除
-            if (isSuccess) {
-                stringRedisTemplate.opsForZSet().remove(key, userId.toString());
-            }
-        }
-        return Result.ok();
+    @Transactional
+    public Result likeBlog(Long id, Boolean liked) {
+        long uid = UserHolder.getUser().getId();
+        if (db.queryForList("select id from tb_blog where id=? for update", Long.class, id).isEmpty())
+            return Result.fail("笔记不存在");
+        boolean exists = !db.queryForList("select user_id from tb_blog_like where blog_id=? and user_id=? for update",
+                Long.class, id, uid).isEmpty();
+        if (liked != null && liked == exists) return Result.ok(exists);
+        if (exists) db.update("delete from tb_blog_like where blog_id=? and user_id=?", id, uid);
+        else db.update("insert into tb_blog_like(blog_id,user_id) values (?,?)", id, uid);
+        if (db.update("update tb_blog set liked=liked+? where id=?", exists ? -1 : 1, id) != 1)
+            throw new IllegalStateException("点赞更新失败");
+        return Result.ok(!exists);
     }
 
     @Override
     public Result queryBlogLikes(Long id) {
-        String key = BLOG_LIKED_KEY + id;
-        // 1.查询top5的点赞用户 zrange key 0 4
-        Set<String> top5 = stringRedisTemplate.opsForZSet().range(key, 0, 4);
-        if (top5 == null || top5.isEmpty()) {
-            return Result.ok(Collections.emptyList());
-        }
-        // 2.解析出其中的用户id
-        List<Long> ids = top5.stream().map(Long::valueOf).collect(Collectors.toList());
+        List<Long> ids = db.queryForList("select user_id from tb_blog_like where blog_id=? order by liked_at,user_id limit 5",
+                Long.class, id);
+        if (ids.isEmpty()) return Result.ok(Collections.emptyList());
         String idStr = StrUtil.join(",", ids);
         // 3.根据用户id查询用户 WHERE id IN ( 5 , 1 ) ORDER BY FIELD(id, 5, 1)
         List<UserDTO> userDTOS = userService.query()
@@ -152,7 +138,16 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
     public Result saveBlog(Blog blog) {
         // 1.获取登录用户
         UserDTO user = UserHolder.getUser();
+        if (StrUtil.isBlank(blog.getTitle()) || blog.getTitle().length()>255 ||
+                StrUtil.isBlank(blog.getContent()) || blog.getContent().length()>2048 ||
+                blog.getImages()==null || blog.getImages().length()>2048 || blog.getImages().split(",", -1).length>9 ||
+                db.queryForObject("select count(*) from tb_shop where id=?", Integer.class, blog.getShopId())==0)
+            return Result.fail("请检查商铺、标题、正文和图片");
         blog.setId(null);
+        blog.setCreateTime(null);
+        blog.setUpdateTime(null);
+        blog.setLiked(0);
+        blog.setComments(0);
         blog.setUserId(user.getId());
         // 2.保存探店笔记
         boolean isSuccess = save(blog);
@@ -162,15 +157,19 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
         blogImages.bind(blog.getImages(), user.getId(), blog.getId());
         // 3.查询笔记作者的所有粉丝 select * from tb_follow where follow_user_id = ?
         List<Follow> follows = followService.query().eq("follow_user_id", user.getId()).list();
-        // 4.推送笔记id给所有粉丝
-        for (Follow follow : follows) {
-            // 4.1.获取粉丝id
-            Long userId = follow.getUserId();
-            // 4.2.推送
-            String key = FEED_KEY + userId;
-            stringRedisTemplate.opsForZSet().add(key, blog.getId().toString(), System.currentTimeMillis());
-        }
-        // 5.返回id
+        long published = System.currentTimeMillis();
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronizationAdapter() {
+            @Override public void afterCommit() {
+                for (Follow follow : follows) {
+                    try {
+                        stringRedisTemplate.opsForZSet().add(FEED_KEY + follow.getUserId(), blog.getId().toString(), published);
+                    } catch (RuntimeException failure) {
+                        org.slf4j.LoggerFactory.getLogger(BlogServiceImpl.class).error(
+                                "Feed 待补投 blog={} recipient={} score={}", blog.getId(), follow.getUserId(), published);
+                    }
+                }
+            }
+        });
         return Result.ok(blog.getId());
     }
 

@@ -19,10 +19,10 @@
 <body>
 <div id="app">
   <div class="search-bar">
-    <div class="city-btn">杭州 <i class="el-icon-arrow-down"></i></div>
+    <div class="city-btn">杭州</div>
     <div class="search-input">
-      <el-input size="mini" placeholder="请输入商户名、地点">
-        <i slot="prefix" class="el-input__icon el-icon-search"></i>
+      <el-input @keyup.enter.native="search" v-model="keyword" size="mini" placeholder="按店名搜索">
+        <i @click="search" slot="prefix" class="el-input__icon el-icon-search"></i>
       </el-input>
     </div>
     <div class="header-icon" @click="toPage(4)"><i class="el-icon-user"></i></div>
@@ -35,8 +35,8 @@
   </div>
   <div class="blog-list" @scroll="onScroll">
     <div class="blog-box" v-for="b in blogs" :key="b.id">
-      <div class="blog-img" @click="toBlogDetail(b)"><img :src="b.img" alt=""></div>
-      <div class="blog-title">{{b.title}}</div>
+      <div class="blog-img" @click="toBlogDetail(b)"><img v-if="b.img" :src="b.img" alt=""></div>
+      <div class="blog-title" @click="toBlogDetail(b)">{{b.title}}</div>
       <div class="blog-foot">
         <div class="blog-user-icon"><img :src="b.icon || '/imgs/icons/default-icon.png'" alt=""></div>
         <div class="blog-user-name">{{b.name}}</div>
@@ -61,7 +61,7 @@
 
   const app = new Vue({
     el: "#app",
-    data: {
+    data: {keyword:"",
       isReachBottom: false,
       types: [], // 类型列表
       blogs: [], // 播客列表
@@ -73,6 +73,7 @@
       this.queryHotBlogsScroll();
     },
     methods: {
+      search(){if(this.keyword.trim()) location.href="/shop-list.html?q="+encodeURIComponent(this.keyword.trim())},
       queryTypes() {
         axios.get("/shop-type/list")
           .then(({data}) => {
@@ -93,7 +94,7 @@
           })
       },
       addLike(b) {
-        axios.put("/blog/like/" +b.id)
+        axios.put("/blog/like/" +b.id+"?liked="+!b.isLike)
           .then(({data}) => {
             this.queryBlogById(b)
           })
@@ -109,7 +110,7 @@
           })
           .catch(() => {
             this.$message.error
-            b.liked ++;
+
           })
       },
       onScroll(e) {

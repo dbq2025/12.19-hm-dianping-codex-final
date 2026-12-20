@@ -84,10 +84,14 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     @Override
     public Result queryShopByType(Integer typeId, Integer current, Double x, Double y) {
         // 1.判断是否需要根据坐标查询
-        if (x == null || y == null) {
+        if (current < 1 || current > 10000 || (x == null) != (y == null) ||
+                (x != null && (!Double.isFinite(x) || !Double.isFinite(y) || Math.abs(x)>180 || Math.abs(y)>85.05112878)))
+            return Result.fail("页码或坐标无效");
+        if (x == null) {
             // 不需要坐标查询，按数据库查询
             Page<Shop> page = query()
                     .eq("type_id", typeId)
+                    .orderByAsc("id")
                     .page(new Page<>(current, SystemConstants.DEFAULT_PAGE_SIZE));
             // 返回数据
             return Result.ok(page.getRecords());

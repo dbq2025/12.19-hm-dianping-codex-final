@@ -33,8 +33,8 @@ public class BlogController {
     }
 
     @PutMapping("/like/{id}")
-    public Result likeBlog(@PathVariable("id") Long id) {
-        return blogService.likeBlog(id);
+    public Result likeBlog(@PathVariable("id") Long id, @RequestParam(required=false) Boolean liked) {
+        return blogService.likeBlog(id, liked);
     }
 
     @GetMapping("/of/me")
