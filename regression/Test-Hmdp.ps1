@@ -84,10 +84,12 @@ error_log nginx-error.log;
 events { worker_connections 128; }
 http {
     include "$mimeTypes";
-    access_log nginx-access.log;
+    access_log off;
+    client_max_body_size 3m;
     server {
         listen 127.0.0.1:18080;
         root "$frontend";
+        location /imgs/blogs/ { alias "${nginxPrefix}imgs/blogs/"; }
         location / { index index.html; }
         location /api/ { proxy_pass http://127.0.0.1:18081/; }
     }

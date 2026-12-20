@@ -1,5 +1,5 @@
 // Node 22+, isolated Chrome profile. Test sessions are passed on stdin only.
-import {spawn} from 'node:child_process'
+import {spawn,execFileSync} from 'node:child_process'
 import {existsSync, readFileSync, writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
@@ -119,6 +119,44 @@ try {
   assert.ok(!(await visible(id)))
   await shot('denied')
   console.log('refresh, list, re-entry, resume, account isolation passed')
+  // 使用隔离 Redis 取本轮测试码，凭证不写入截图和日志。
+  await session('')
+  await go('login.html')
+  const phone = '13890000189'
+  const fill = async (selector, value) => evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');el.value='+JSON.stringify(value)+';el.dispatchEvent(new Event("input",{bubbles:true}))})()')
+  await fill('input[placeholder="请输入手机号"]',phone)
+  await evaluate('document.querySelector(".el-button--success").click()')
+  await until(()=>evaluate('document.querySelector(".el-button--success").disabled'),'code issued')
+  const project = process.env.HMDP_REGRESSION_PROJECT
+  assert.match(project,/^hmdp-regression-\d{17}-\d+$/)
+  const code = execFileSync('docker',['exec',project+'-redis-1','redis-cli','GET','login:code:'+phone],{encoding:'utf8',windowsHide:true}).trim()
+  assert.ok(/^\d{6}$/.test(code))
+  await fill('input[placeholder="请输入验证码"]',code)
+  await evaluate('document.querySelector("#readed").click();[...document.querySelectorAll("button")].find(x=>x.innerText.trim()==="登录").click()')
+  await until(()=>evaluate('location.pathname==="/index.html" && !!sessionStorage.getItem("token")'),'login')
+  await go('blog-edit.html')
+  await evaluate('axios.put("/shop",{id:1,name:"blocked"}).catch(msg=>window.denied=msg)')
+  await until(()=>evaluate('window.denied==="无权管理该门店" && !!sessionStorage.getItem("token")'),'403 retained session')
+  const addImage = async () => {
+    await evaluate('document.createElement("canvas").toBlob(blob=>{const d=new DataTransfer();d.items.add(new File([blob],"test.png",{type:"image/png"}));const el=document.querySelector("input[type=file]");el.files=d.files;el.dispatchEvent(new Event("change"))})')
+    await until(()=>evaluate('document.querySelector(".pic-box img")?.naturalWidth>0'),'image served')
+  }
+  await addImage()
+  await evaluate('document.querySelector(".pic-box i").click()')
+  await until(()=>evaluate('!document.querySelector(".pic-box")'),'delete draft')
+  await addImage()
+  await fill('.blog-title input','T07 Chrome')
+  await fill('textarea','T07 browser upload')
+  await until(()=>evaluate('!!document.querySelector(".shop-item")'),'shop choice')
+  await evaluate('document.querySelector(".shop-item").click()')
+  await evaluate('document.querySelector(".header-commit-btn").click()')
+  await until(()=>evaluate('location.pathname==="/info.html" && !!document.querySelector(".logout-btn")'),'publish')
+  await evaluate('document.querySelector(".logout-btn").click()')
+  await until(()=>evaluate('!sessionStorage.getItem("token") && location.pathname==="/"'),'logout')
+  await session('invalid')
+  await call('Page.navigate',{url:base+'info.html'})
+  await until(()=>evaluate('location.pathname==="/login.html" && !sessionStorage.getItem("token")'),'401 cleared session')
+  console.log('T07 login, 403, upload, draft deletion, publish, logout and 401 passed')
 } finally {
   if (call) await call('Browser.close').catch(()=>{})
   socket?.close()

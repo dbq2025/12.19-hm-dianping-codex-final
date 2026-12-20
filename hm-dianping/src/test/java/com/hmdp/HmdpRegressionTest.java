@@ -74,6 +74,7 @@ public final class HmdpRegressionTest {
     private final SeckillOrderRegression orders;
     private final SeckillActivity activity;
     private long outageId;
+    private Account merchant, secondMerchant;
     private final ConfigurableApplicationContext context;
     private volatile String sendFault = "";
     private final List<String> sends = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -138,6 +139,7 @@ public final class HmdpRegressionTest {
         }));
         ConfigurableApplicationContext context = application.run(
                 "--server.address=127.0.0.1",
+                "--hmdp.demo.enabled=true", "--hmdp.upload.root=" + runDirectory + "/imgs",
                 "--server.port=" + (args.length == 0 ? "18081" : "0"),
                 "--hmdp.seckill.consume=false",
                 "--hmdp.recovery.enabled=false",
@@ -203,6 +205,7 @@ public final class HmdpRegressionTest {
 
     private void run() {
         verify("login, code expiry, token refresh and session isolation", this::loginAndSession);
+        verify("T07 code and logout", this::sessions);
         verify("daily sign-in and streak", this::signIn);
         verify("shop categories, search, cache hit and update invalidation", this::shopCache);
         verify("nearby shops and pagination", this::nearbyShops);
@@ -212,6 +215,8 @@ public final class HmdpRegressionTest {
         verify("feed cursor across equal timestamps", this::feed);
         verify("active regular voucher in shop listing", this::regularVoucher);
         verify("T03 migration", this::migrateActivity);
+        verify("T07 merchant scope", this::merchantScope);
+        verify("T07 upload ownership", this::uploads);
         verify("T02 migration and historical orders", orders::migration);
         verify("T02 replay, identity conflicts and termination", orders::replay);
         verify("T02 concurrent single purchase and oversell protection", orders::competition);
@@ -226,7 +231,7 @@ public final class HmdpRegressionTest {
         verify("seckill reservations match MySQL orders and stock", this::seckillPersistence);
         verify("T04 sends, pause, duplicate and replay", this::sendAndPause);
         if ("1".equals(System.getenv("HMDP_BROWSER_TEST"))) {
-            verify("T06 browser A5", this::browserOrders);
+            verify("T06 browser A5 and T07 session and upload", this::browserOrders);
         }
         verify("T04 isolation and rollback", () -> new KafkaRegression(context).isolation(addVoucher("T04 quarantine")));
         listeners.getListenerContainer("seckill-v1").stop();
@@ -265,6 +270,158 @@ public final class HmdpRegressionTest {
         }
     }
 
+    private List<ResponseEntity<JsonNode>> tenRequests(Callable<ResponseEntity<JsonNode>> action) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(10);
+        try {
+            List<ResponseEntity<JsonNode>> results = new ArrayList<>();
+            for (Future<ResponseEntity<JsonNode>> result : pool.invokeAll(java.util.Collections.nCopies(10, action))) {
+                results.add(result.get());
+            }
+            return results;
+        } finally { pool.shutdownNow(); }
+    }
+
+    private void sessions() throws Exception {
+        assertFalse(new com.hmdp.service.impl.UserServiceImpl().sendCode(phone(183),null).getSuccess());
+        String phone = phone(183);
+        List<ResponseEntity<JsonNode>> issued = tenRequests(() -> request(HttpMethod.POST,"/user/code?phone="+phone,null,null));
+        assertEquals(9, issued.stream().filter(r -> r.getStatusCodeValue()==429).count());
+        assertEquals(1, issued.stream().filter(r -> r.getStatusCodeValue()==200 && r.getBody().path("success").asBoolean()).count());
+        assertTrue(redis.getExpire(LOGIN_COOLDOWN_KEY+phone) > 50);
+        String code = redis.opsForValue().get(LOGIN_CODE_KEY+phone);
+        assertNotNull(code);
+        expectFailure(request(HttpMethod.POST,"/user/login",null,loginBody(phone,"wrong")), "验证码错误");
+        List<ResponseEntity<JsonNode>> results = tenRequests(() -> request(HttpMethod.POST,"/user/login",null,loginBody(phone,code)));
+        assertEquals(1,results.stream().filter(r -> r.getBody().path("success").asBoolean()).count());
+        assertEquals(9,results.stream().filter(r -> r.getBody().path("errorMsg").asText().contains("验证码错误")).count());
+        assertFalse(redis.hasKey(LOGIN_CODE_KEY+phone));
+        expectFailure(request(HttpMethod.POST,"/user/login",null,loginBody(phone,code)), "验证码错误");
+        Account another = login(181);
+        String key = LOGIN_USER_KEY + another.token;
+        redis.expire(key,20,TimeUnit.SECONDS);
+        get("/shop/1",another);
+        assertTrue(redis.getExpire(key)>1700);
+        success(request(HttpMethod.POST,"/user/logout",another,null));
+        assertFalse(redis.hasKey(key));
+        for (String path : new String[]{"/user/me","/voucher-order/mine"}) {
+            assertEquals(401, request(HttpMethod.GET,path,another,null).getStatusCodeValue());
+        }
+        assertEquals(401,request(HttpMethod.POST,"/user/logout",another,null).getStatusCodeValue());
+        assertEquals(401,request(HttpMethod.PUT,"/shop",another,json.createObjectNode().put("id",1)).getStatusCodeValue());
+        assertEquals(merchant.id,get("/user/me",merchant).path("id").asLong());
+        String replace = phone(184);
+        sendCode(replace);
+        redis.opsForValue().set(LOGIN_CODE_KEY+replace,"expired",120,TimeUnit.SECONDS);
+        redis.expire(LOGIN_COOLDOWN_KEY+replace,1,TimeUnit.MILLISECONDS);
+        await(() -> !redis.hasKey(LOGIN_COOLDOWN_KEY+replace),3);
+        sendCode(replace);
+        expectFailure(request(HttpMethod.POST,"/user/login",null,loginBody(replace,"expired")), "验证码错误");
+    }
+
+    private void merchantScope() {
+        Account a = login(185), b = login(186);
+        for (int shop : new int[]{1,2}) {
+            Account owner = shop==1 ? merchant : secondMerchant;
+            Account other = shop==1 ? secondMerchant : merchant;
+            String key = CACHE_SHOP_KEY + shop;
+            String name = get("/shop/"+shop,null).path("name").asText();
+            String cached = redis.opsForValue().get(key);
+            int count = database.queryForObject("SELECT COUNT(*) FROM tb_voucher",Integer.class);
+            int activities = database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher",Integer.class);
+            java.util.Set<String> keys = redis.keys("seckill:*");
+            ObjectNode changes = json.createObjectNode().put("id",shop).put("name","blocked");
+            for (Account actor : new Account[]{null,a,b,other}) {
+                int denied = actor==null ? 401 : 403;
+                assertEquals(denied, request(HttpMethod.PUT,"/shop",actor,changes).getStatusCodeValue());
+                for (String path : new String[]{"/voucher","/voucher/seckill"}) {
+                    assertEquals(denied, request(HttpMethod.POST,path,actor,voucherBody("blocked").put("shopId",shop)
+                            .put("type",path.equals("/voucher")?0:1)).getStatusCodeValue());
+                }
+            }
+            assertEquals(403,request(HttpMethod.POST,"/shop",owner,changes).getStatusCodeValue());
+            assertEquals(name,database.queryForObject("SELECT name FROM tb_shop WHERE id=?",String.class,shop));
+            assertEquals(cached,redis.opsForValue().get(key));
+            assertEquals(count,database.queryForObject("SELECT COUNT(*) FROM tb_voucher",Integer.class).intValue());
+            assertEquals(activities,database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher",Integer.class).intValue());
+            assertEquals(keys,redis.keys("seckill:*"));
+            int score = database.queryForObject("SELECT score FROM tb_shop WHERE id=?",Integer.class,shop);
+            success(request(HttpMethod.PUT,"/shop",owner,changes.put("name",name).put("score",999)));
+            assertEquals(score,database.queryForObject("SELECT score FROM tb_shop WHERE id=?",Integer.class,shop).intValue());
+            long normal = success(request(HttpMethod.POST,"/voucher",owner,voucherBody("T07 normal").put("shopId",shop).put("type",0))).asLong();
+            assertEquals(shop,database.queryForObject("SELECT shop_id FROM tb_voucher WHERE id=? AND type=0",Integer.class,normal).intValue());
+            long sale = success(request(HttpMethod.POST,"/voucher/seckill",owner,voucherBody("T07 sale").put("shopId",shop))).asLong();
+            assertEquals("5",redis.opsForValue().get(SECKILL_STOCK_KEY+sale));
+        }
+        assertEquals(400,request(HttpMethod.POST,"/voucher",merchant,voucherBody("owner").put("type",0).put("ownerId",a.id)).getStatusCodeValue());
+        expectFailure(request(HttpMethod.POST,"/voucher",merchant,voucherBody("wrong type")),"普通券类型错误");
+        expectFailure(request(HttpMethod.POST,"/voucher/seckill",merchant,voucherBody("id").put("id",1)),"不能指定系统字段");
+        database.update("DELETE FROM tb_shop_merchant WHERE user_id=?",secondMerchant.id);
+        assertEquals(403,request(HttpMethod.POST,"/voucher/seckill",secondMerchant,voucherBody("revoked").put("shopId",2)).getStatusCodeValue());
+    }
+
+    private ResponseEntity<JsonNode> upload(Account actor, byte[] data) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(org.springframework.http.MediaType.MULTIPART_FORM_DATA);
+        if (actor != null) headers.set("authorization",actor.token);
+        org.springframework.util.LinkedMultiValueMap<String,Object> body = new org.springframework.util.LinkedMultiValueMap<>();
+        body.add("file",new org.springframework.core.io.ByteArrayResource(data) {
+            public String getFilename() { return "example.png"; }
+        });
+        return http.exchange(BASE_URL+"/upload/blog",HttpMethod.POST,new HttpEntity<>(body,headers),JsonNode.class);
+    }
+
+    private void uploads() throws Exception {
+        Account a = login(187), b = login(188);
+        String delete = "/upload/blog/delete?name=";
+        java.io.ByteArrayOutputStream png = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(new java.awt.image.BufferedImage(2,2,1),"png",png);
+        assertEquals(401,upload(null,png.toByteArray()).getStatusCodeValue());
+        java.io.ByteArrayOutputStream jpeg = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(new java.awt.image.BufferedImage(3,3,1),"jpg",jpeg);
+        String actualJpeg = success(upload(a,jpeg.toByteArray())).asText();
+        assertTrue(actualJpeg.endsWith(".jpg"));
+        success(request(HttpMethod.DELETE,delete+actualJpeg,a,null));
+        assertEquals(400,upload(a,new byte[]{1,2}).getStatusCodeValue());
+        assertEquals(413,upload(a,new byte[2097153]).getStatusCodeValue());
+        assertEquals(400,request(HttpMethod.DELETE,delete+"../test",a,null).getStatusCodeValue());
+        String path = success(upload(a,png.toByteArray())).asText();
+        Path root = Paths.get(System.getenv("HMDP_REGRESSION_RUN_DIR"),"imgs");
+        Path file = root.resolve(path.substring(1));
+        assertTrue(Files.isRegularFile(file));
+        assertEquals(401,request(HttpMethod.DELETE,delete+path,null,null).getStatusCodeValue());
+        assertEquals(403,request(HttpMethod.DELETE,delete+path,b,null).getStatusCodeValue());
+        assertFalse(request(HttpMethod.GET,delete+path,a,null).getStatusCode().is2xxSuccessful());
+        ObjectNode note = json.createObjectNode().put("shopId",1).put("title","T07 image").put("content","test").put("images","/imgs"+path);
+        assertEquals(403,request(HttpMethod.POST,"/blog",b,note).getStatusCodeValue());
+        assertEquals(0,database.queryForObject("SELECT COUNT(*) FROM tb_blog WHERE title='T07 image'",Integer.class).intValue());
+        long id = success(request(HttpMethod.POST,"/blog",a,note)).asLong();
+        assertEquals(id,database.queryForObject("SELECT blog_id FROM tb_blog_upload WHERE path=?",Long.class,path).longValue());
+        assertEquals(403,request(HttpMethod.DELETE,delete+path,a,null).getStatusCodeValue());
+        assertTrue(Files.exists(file));
+        String draft = success(upload(a,png.toByteArray())).asText();
+        success(request(HttpMethod.DELETE,delete+draft,a,null));
+        assertFalse(Files.exists(root.resolve(draft.substring(1))));
+        Files.write(root.resolve(draft.substring(1)),png.toByteArray());
+        assertEquals(403,request(HttpMethod.DELETE,delete+draft,a,null).getStatusCodeValue());
+        assertTrue(Files.exists(root.resolve(draft.substring(1))));
+        String race = success(upload(a,png.toByteArray())).asText();
+        note.put("images","/imgs"+race);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<ResponseEntity<JsonNode>> post = pool.submit(() -> request(HttpMethod.POST,"/blog",a,note));
+            Future<ResponseEntity<JsonNode>> remove = pool.submit(() -> request(HttpMethod.DELETE,delete+race,a,null));
+            boolean published = post.get().getStatusCodeValue()==200;
+            assertEquals(published ? 403 : 200,remove.get().getStatusCodeValue());
+            success(published ? post.get() : remove.get());
+            assertEquals(403,(published ? remove.get() : post.get()).getStatusCodeValue());
+            assertEquals(published,Files.exists(root.resolve(race.substring(1))));
+            assertEquals(published ? 1 : 0,database.queryForObject("SELECT COUNT(*) FROM tb_blog_upload WHERE path=? AND blog_id IS NOT NULL",Integer.class,race).intValue());
+        } finally { pool.shutdownNow(); }
+        String missing = success(upload(a,png.toByteArray())).asText();
+        Files.delete(root.resolve(missing.substring(1)));
+        assertEquals(500,request(HttpMethod.DELETE,delete+missing,a,null).getStatusCodeValue());
+    }
+
     private void loginAndSession() throws InterruptedException {
         assertEquals(401, request(HttpMethod.GET, "/user/me", null, null).getStatusCodeValue());
         expectFailure(request(HttpMethod.POST, "/user/code?phone=invalid", null, null), "手机号格式错误");
@@ -275,6 +432,9 @@ public final class HmdpRegressionTest {
         await(() -> !Boolean.TRUE.equals(redis.hasKey(LOGIN_CODE_KEY + phone)), 3);
         expectFailure(request(HttpMethod.POST, "/user/login", null, loginBody(phone, code)), "验证码错误");
 
+        merchant = login(181);
+        secondMerchant = login(182);
+        database.update("INSERT INTO tb_shop_merchant VALUES (?,1),(?,2)",merchant.id,secondMerchant.id);
         Account first = login(1);
         Account second = login(2);
         assertNotEquals(first.id, second.id);
@@ -314,7 +474,7 @@ public final class HmdpRegressionTest {
         database.update("UPDATE tb_shop SET name = ? WHERE id = ?", "Regression database value", 1);
         try {
             assertEquals(original, get("/shop/1", null).path("name").asText(), "The cached result should win");
-            success(request(HttpMethod.PUT, "/shop", null, json.createObjectNode().put("id", 1).put("name", "Regression updated shop")));
+            success(request(HttpMethod.PUT, "/shop", merchant, json.createObjectNode().put("id", 1).put("name", "Regression updated shop")));
             assertEquals("Regression updated shop", database.queryForObject("SELECT name FROM tb_shop WHERE id = 1", String.class));
             assertEquals("Regression updated shop", get("/shop/1", null).path("name").asText());
         } finally {
@@ -467,7 +627,7 @@ public final class HmdpRegressionTest {
                 .setType(1).setPayValue(100L).setActualValue(200L).setStock(5)
                 .setBeginTime(now.minusHours(1)).setEndTime(now.plusHours(1));
         transaction.executeWithoutResult(status -> {
-            vouchers.addSeckillVoucher(rollback);
+            publishAsMerchant(rollback);
             assertNull(redis.opsForValue().get(SECKILL_STOCK_KEY + rollback.getId()));
             status.setRollbackOnly();
         });
@@ -725,9 +885,25 @@ public final class HmdpRegressionTest {
     private void voucherCreationWhileRedisIsDown() {
         String title = "Regression creation without Redis";
         Integer seckillRows = database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher", Integer.class);
-        outageId = success(request(HttpMethod.POST, "/voucher/seckill", null, voucherBody(title))).asLong();
+        assertOutageResponse("logout-redis",5000,()->request(HttpMethod.POST,"/user/logout",merchant,null));
+        assertOutageResponse("merchant-redis",5000,()->request(HttpMethod.POST,"/voucher/seckill",merchant,voucherBody(title)));
+        assertEquals(seckillRows,database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher", Integer.class));
+        // 模拟已认证后 Redis 才中断，保留 V1 提交后初始化恢复断言。
+        LocalDateTime now = LocalDateTime.now();
+        Voucher pending = new Voucher().setShopId(1L).setTitle(title).setType(1).setStock(5)
+                .setPayValue(100L).setActualValue(200L).setBeginTime(now.minusHours(1)).setEndTime(now.plusHours(1));
+        publishAsMerchant(pending);
+        outageId = pending.getId();
         assertEquals("PENDING", database.queryForObject("SELECT init_state FROM tb_seckill_voucher WHERE voucher_id=?", String.class, outageId));
         assertEquals(seckillRows + 1, database.queryForObject("SELECT COUNT(*) FROM tb_seckill_voucher", Integer.class).intValue());
+    }
+
+    private void publishAsMerchant(Voucher voucher) {
+        com.hmdp.dto.UserDTO user = new com.hmdp.dto.UserDTO();
+        user.setId(merchant.id);
+        com.hmdp.utils.UserHolder.saveUser(user);
+        try { vouchers.addSeckillVoucher(voucher); }
+        finally { com.hmdp.utils.UserHolder.removeUser(); }
     }
 
     private void migrateActivity() {
@@ -750,9 +926,9 @@ public final class HmdpRegressionTest {
     private void interruptActivity() throws Exception {
         for (int stock : new int[]{0,5}) {
             LocalDateTime now = LocalDateTime.now().withNano(0);
-            Voucher invalid = new Voucher().setType(1).setStock(stock).setBeginTime(now)
+            Voucher invalid = new Voucher().setShopId(1L).setType(1).setStock(stock).setBeginTime(now)
                     .setEndTime(stock == 0 ? now.plusMinutes(1) : now.plusNanos(1));
-            assertThrows(IllegalArgumentException.class, () -> vouchers.addSeckillVoucher(invalid));
+            assertThrows(IllegalArgumentException.class, () -> publishAsMerchant(invalid));
             assertNull(invalid.getId());
         }
         Account user = login(43);
@@ -787,7 +963,7 @@ public final class HmdpRegressionTest {
         int before = sends.size();
         for (int offset : new int[]{-5, 5}) {
             LocalDateTime start = LocalDateTime.now().plusHours(offset);
-            long id = success(request(HttpMethod.POST, "/voucher/seckill", null, voucherBody("T03 window")
+            long id = success(request(HttpMethod.POST, "/voucher/seckill", merchant, voucherBody("T03 window")
                     .put("beginTime",start.toString()).put("endTime",start.plusHours(1).toString()))).asLong();
             expectFailure(reserve(id,user), offset < 0 ? "活动已结束" : "活动未开始");
             assertEquals("5",redis.opsForValue().get(SECKILL_STOCK_KEY + id));
@@ -831,7 +1007,7 @@ public final class HmdpRegressionTest {
         }
         org.springframework.kafka.listener.MessageListenerContainer listener = listeners.getListenerContainer("seckill-v1");
         listener.pause();
-        long voucher = success(request(HttpMethod.POST,"/voucher/seckill",null,voucherBody("T04 pause").put("stock",1))).asLong();
+        long voucher = success(request(HttpMethod.POST,"/voucher/seckill",merchant,voucherBody("T04 pause").put("stock",1))).asLong();
         ExecutorService pool = Executors.newFixedThreadPool(20);
         long order;
         long time;
@@ -864,7 +1040,7 @@ public final class HmdpRegressionTest {
 
     private void duplicates() throws Exception {
         Account user = login(42);
-        long id = success(request(HttpMethod.POST, "/voucher/seckill", null, voucherBody("T03 last").put("stock",1))).asLong();
+        long id = success(request(HttpMethod.POST, "/voucher/seckill", merchant, voucherBody("T03 last").put("stock",1))).asLong();
         ExecutorService pool = Executors.newFixedThreadPool(20);
         try {
             List<Callable<Long>> calls = new ArrayList<>();
@@ -1159,7 +1335,7 @@ public final class HmdpRegressionTest {
     }
 
     private long addVoucher(String title) {
-        return success(request(HttpMethod.POST, "/voucher/seckill", null, voucherBody(title))).asLong();
+        return success(request(HttpMethod.POST, "/voucher/seckill", merchant, voucherBody(title))).asLong();
     }
 
     private ObjectNode voucherBody(String title) {
@@ -1184,6 +1360,11 @@ public final class HmdpRegressionTest {
 
     private Account login(int number) {
         String phone = phone(number);
+        // 仅测试夹具缩短同号重登等待，不改变业务冷却时间。
+        if (Boolean.TRUE.equals(redis.expire(LOGIN_COOLDOWN_KEY + phone, 1, TimeUnit.MILLISECONDS))) {
+            try { await(() -> !redis.hasKey(LOGIN_COOLDOWN_KEY + phone), 3); }
+            catch (InterruptedException ex) { throw new IllegalStateException(ex); }
+        }
         String token = success(request(HttpMethod.POST, "/user/login", null, loginBody(phone, sendCode(phone)))).asText();
         assertFalse(token.isEmpty(), "Login must return a token");
         long id = get("/user/me", new Account(0, token)).path("id").asLong();

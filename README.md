@@ -22,14 +22,23 @@
    $env:SPRING_DATASOURCE_URL = 'jdbc:mysql://127.0.0.1:3307/hmdp?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true'
    $env:SPRING_DATASOURCE_USERNAME = 'hmdp'
    $env:SPRING_DATASOURCE_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'MYSQL_PASSWORD' -AsSecureString)).Password
+   # 仅在本机演示时开启验证码登录，不发送真实短信
+   $env:HMDP_DEMO_ENABLED = 'true'
+   $env:SERVER_ADDRESS = '127.0.0.1'
    Set-Location hm-dianping
    mvn spring-boot:run
    ```
 
 3. 将自行准备的 `nginx.exe` 放在 `hmdp-nginx` 下。在仓库根目录另开终端，运行 `.\hmdp-nginx\start-nginx.bat`，打开 [本地首页](http://127.0.0.1:8080/)。Nginx 将接口请求转发至 8081。结束后使用 `.\hmdp-nginx\stop-nginx.bat` 停止前端代理。
 
+## T07 登录与门店权限
+
+- 默认关闭演示取码。按上面配置启动后，在登录页点击发送，另开终端从仓库根目录执行 `docker compose exec redis redis-cli GET login:code:13890000990`，号码换成本次使用的虚构演示号码。验证码两分钟内一次有效，重发间隔 60 秒。会话空闲 30 分钟过期，可用 `HMDP_SESSION_MINUTES` 调整。退出只注销当前会话。
+- 新建 Compose 空卷会自动执行 [T07 增量 SQL](hm-dianping/src/main/resources/db/t07-migrate.sql)。旧卷需单独核对并应用该脚本，禁止重跑全量初始化。脚本不分配商户权限。已授权的演示账号按实际用户和门店 ID 预绑定到 `tb_shop_merchant(user_id,shop_id)`，未绑定时改店、发券均返回 403。V1 的 T02/T03 迁移要求不变。
+- 从后端目录启动时，上传默认落在 `../hmdp-nginx/html/hmdp/imgs/blogs`。如设置 `HMDP_UPLOAD_ROOT`，同时配置 Nginx 的 /imgs/blogs/ 映射。仅允许删除自己未发布的图片。旧图片不自动认领。
+
 ## 回归与已知限制
 
 - 在仓库根目录用 PowerShell 7 运行 `.\regression\Test-Hmdp.ps1`。先按[回归说明](regression/README.md)配置 `-JavaHome` 和 `-MavenWork`。默认路径依赖旧开发机的 JDK 和离线缓存。脚本会创建隔离环境并在退出时清理本轮容器和卷。说明中的运行记录来自迁移前。
-- 秒杀 Kafka 监听代码处于注释状态。拿到订单号后仍需核对 MySQL 落库和库存变化。登出尚未完成，图片上传路径沿用教学环境，部分人像未随仓库发布，页面可能缺图。
-- 项目仅供本地开发。调试日志包含登录验证码，请勿公开运行日志或直接将开发环境暴露到公网。
+- 秒杀消费和自动恢复默认关闭，拿到受理单号后仍需核对 MySQL 落库和库存。
+- 项目仅供本地开发，勿公开运行日志或直接将演示环境暴露到公网。
