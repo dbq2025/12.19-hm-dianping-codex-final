@@ -25,6 +25,8 @@ public class SeckillOrderQuery {
         String orderId;
         String voucherId;
         String status;
+        int type;
+        Long payValue;
     }
 
     private List<Item> results(String filter, Object... params) {
@@ -36,7 +38,7 @@ public class SeckillOrderQuery {
             } else if ("CREATED".equals(rs.getString("result")) && status > 0 && status < STATES.length) {
                 state = STATES[status];
             }
-            return new Item(rs.getString("order_id"), rs.getString("voucher_id"), state);
+            return new Item(rs.getString("order_id"), rs.getString("voucher_id"), state,1,null);
         }, params);
     }
 
@@ -52,10 +54,23 @@ public class SeckillOrderQuery {
                 && id.equals(redis.opsForHash().get("seckill:buyers:" + voucher, "" + user))
                 && redis.opsForHash().hasKey("seckill:delivery:" + voucher, id)
                 && !redis.opsForHash().hasKey("seckill:delivery:" + voucher, id + ":review");
-        return new Item(id, voucher, waiting ? "PROCESSING" : "REVIEW");
+        return new Item(id, voucher, waiting ? "PROCESSING" : "REVIEW",1,null);
+    }
+
+    private List<Item> regular(String filter, Object... params) {
+        return db.query("SELECT o.id,o.voucher_id,o.status,o.pay_value FROM tb_voucher_order o "+
+                "JOIN tb_voucher v ON v.id=o.voucher_id AND v.type=0 WHERE o.user_id=? "+filter,
+                (rs,n) -> {
+                    int status = rs.getInt(3);
+                    return new Item(rs.getString(1),rs.getString(2),
+                            status>0 && status<STATES.length ? STATES[status] : "REVIEW",
+                            0,rs.getObject(4)==null ? null : rs.getLong(4));
+                },params);
     }
 
     public Result detail(long user, long id) {
+        List<Item> normal = regular("AND o.id=?",user,id);
+        if (!normal.isEmpty()) return Result.ok(normal.get(0));
         String voucher = redis.<String,String>opsForHash().get("seckill:mine:" + user, "" + id);
         Item item = pending(user, "" + id, voucher);
         List<Item> rows = results("AND r.order_id=?", user, id);
@@ -73,6 +88,8 @@ public class SeckillOrderQuery {
         });
         List<Item> rows = results("AND r.order_id<=? ORDER BY r.order_id DESC LIMIT ?",
                 user, before == null ? Long.MAX_VALUE : before - 1, SIZE + 1);
+        rows.addAll(regular("AND o.id<=? ORDER BY o.id DESC LIMIT ?",user,
+                before==null ? Long.MAX_VALUE : before-1,SIZE+1));
         for (Item row : rows) merged.put(Long.valueOf(row.orderId), row);
         List<Item> page = new ArrayList<>(merged.values());
         Map<String,Object> data = new LinkedHashMap<>();

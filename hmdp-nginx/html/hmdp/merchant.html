@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>商户发券 · 黑马点评</title>
+<style>
+body{margin:0 auto;padding:18px;max-width:680px;background:#f6f6f6;color:#302822;font:15px/1.6 system-ui}
+a{color:#a33b0e;text-decoration:none} h1{font-size:24px;margin:12px 0}
+form,article{background:white;padding:16px;border-radius:14px;margin:12px 0}
+input,select,button{box-sizing:border-box;border:1px solid #ddd;border-radius:8px;padding:10px;font:inherit;background:white;max-width:100%}
+input,select{width:100%;margin:4px 0 12px}
+button{color:#ac3909;cursor:pointer}button:disabled{opacity:.5}
+.primary{background:#ce440c;color:white;border:none;width:100%}
+.row{display:flex;gap:12px;align-items:center;justify-content:space-between}.row label{flex:1;min-width:0}
+small{display:block;color:#746359} [v-cloak]{display:none}
+</style></head>
+<body><main id="app" v-cloak>
+<a href="info.html">‹ 个人主页</a><h1>门店发券</h1>
+<p role="status">{{message}}</p>
+<template v-if="shop">
+<select v-model="shop" @change="load(1)" :disabled="busy"><option v-for="s of shops" :value="s.id">{{s.name}}</option></select>
+<form @submit.prevent="publish">
+<label>券种<select v-model.number="type"><option value="0">普通券 · 不限量</option><option value="1">限时秒杀</option></select></label>
+<label>标题<input required maxlength="255" v-model.trim="title" placeholder="例如 双人午餐代金券"></label>
+<div class="row"><label>售价（元）<input required v-model="price" inputmode="decimal"></label>
+<label>面值（元）<input required v-model="face" inputmode="decimal"></label></div>
+<template v-if="type">
+<label>库存<input required type="number" min="1" v-model.number="stock"></label>
+<label>开始时间（北京时间）<input required type="datetime-local" v-model="begin"></label>
+<label>结束时间（北京时间）<input required type="datetime-local" v-model="end"></label>
+</template>
+<button class="primary" :disabled="busy">发布优惠券</button></form>
+<div class="row"><b>门店优惠券</b><a :href="'shop-detail.html?id='+shop">查看商铺 ›</a><button @click="load(page)">刷新</button></div>
+<article v-for="v in rows" :key="v.id" class="row"><div><b>{{v.title}}</b>
+<small>#{{v.id}} · ¥{{(v.payValue/100).toFixed(2)}} · {{v.type?'秒杀':'普通'}}</small>
+{{v.saleStatus}} {{v.initState||''}}</div>
+<button v-if="v.status==1" @click="closeSale(v)" :disabled="busy">下架</button></article>
+<div class="row"><button :disabled="page===1" @click="load(page-1)">上一页</button>{{page}}<button :disabled="rows.length<20" @click="load(page+1)">下一页</button></div>
+</template></main>
+<script src="./js/vue.js"></script><script src="./js/axios.min.js"></script><script src="./js/common.js"></script>
+<script>
+function cents(s){
+  if(!/^[0-9]{1,6}([.][0-9]{1,2})?$/.test(s)) throw "金额最多两位小数";
+  const [yuan,part=""]=s.split(".");
+  return Number(yuan)*100+Number(part.padEnd(2,"0"));
+}
+new Vue({
+  el:"#app",
+  data:{shops:[],shop:null,rows:[],page:1,message:"",busy:false,type:0,title:"",price:"",face:"",stock:5,begin:"",end:"",version:0},
+  async created(){
+    try{
+      this.shops=(await axios.get("/merchant/shops")).data;
+      if(!this.shops.length) return this.message="当前账号未绑定门店";
+      this.shop=this.shops[0].id;
+      await this.load(1);
+    }catch(e){this.message=String(e)}
+  },
+  methods:{
+    async load(page){
+      const version=++this.version;
+      this.rows=[];
+      this.page=page;
+      try{
+        const {data}=await axios.get("/merchant/shops/"+this.shop+"/vouchers?page="+page);
+        if(version===this.version) this.rows=data;
+      }catch(e){this.message=String(e)}
+    },
+    async publish(){
+      if(this.busy) return;
+      this.busy=true;
+      try{
+        const body={shopId:this.shop,type:this.type,title:this.title,payValue:cents(this.price),actualValue:cents(this.face)};
+        if(this.type) Object.assign(body,{stock:this.stock,beginTime:this.begin+":00",endTime:this.end+":00"});
+        const {data}=await axios.post(this.type?"/voucher/seckill":"/voucher",body);
+        this.message="已发布 #"+data+"，请查看下方状态";
+        this.title="";
+        await this.load(1);
+      }catch(e){this.message=String(e)+"，请先刷新列表核对"}
+      finally{this.busy=false}
+    },
+    async closeSale(v){
+      if(this.busy||!confirm("确认下架 "+v.title+"？")) return;
+      this.busy=true;
+      try{
+        await axios.put("/merchant/vouchers/"+v.id+"/off-shelf");
+        this.message="已下架";
+        await this.load(this.page);
+      }catch(e){this.message="下架未确认，请核对后重试 "+e}
+      finally{this.busy=false}
+    }
+  }
+});
+</script></body></html>

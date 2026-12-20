@@ -35,6 +35,16 @@ public class VoucherOrderController {
     @Resource
     private SeckillOrderQuery query;
 
+    @Resource
+    private com.hmdp.service.impl.RegularOrders regular;
+
+    @PostMapping("regular/{id}")
+    public Result regular(@PathVariable("id") long id,
+                          @org.springframework.web.bind.annotation.RequestBody com.fasterxml.jackson.databind.JsonNode body) {
+        if (body.size()!=1 || !body.path("requestId").isTextual()) return Result.fail("购买参数错误");
+        return regular.buy(UserHolder.getUser().getId(),id,body.get("requestId").asText());
+    }
+
     @GetMapping("mine")
     public Result mine(@RequestParam(value = "before", required = false) Long before, HttpServletResponse response) {
         response.setHeader("Cache-Control", "no-store");

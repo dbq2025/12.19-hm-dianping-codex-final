@@ -40,17 +40,27 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
     @Resource
     private VoucherListCacheService voucherListCacheService;
 
+    @Resource
+    private VoucherSales sales;
+
     @Override
     public Result queryVoucherOfShop(Long shopId) {
         // 【秒杀优惠券信息多级缓存改造】查询优惠券信息（L1 Caffeine + L2 Redis）
         List<Voucher> vouchers = voucherListCacheService.getVoucherByShopId(shopId);
         // 返回结果
-        return Result.ok(vouchers);
+        return Result.ok(sales.display(vouchers));
     }
 
     private void checkPublisher(Voucher voucher) {
         shopAccess.requireOwner(voucher.getShopId());
-        if (voucher.getId() != null || voucher.getCreateTime() != null || voucher.getUpdateTime() != null) {
+        if (voucher.getTitle()==null || voucher.getTitle().trim().isEmpty() || voucher.getTitle().length()>255
+                || voucher.getSubTitle()!=null && voucher.getSubTitle().length()>255
+                || voucher.getRules()!=null && voucher.getRules().length()>1024
+                || voucher.getPayValue()==null || voucher.getActualValue()==null || voucher.getPayValue()<1
+                || voucher.getPayValue()>voucher.getActualValue() || voucher.getActualValue()>99999999)
+            throw new IllegalArgumentException("标题、规则或金额无效");
+        voucher.setTitle(voucher.getTitle().trim());
+        if (voucher.getStatus()!=null || voucher.getId() != null || voucher.getCreateTime() != null || voucher.getUpdateTime() != null) {
             throw new IllegalArgumentException("不能指定系统字段");
         }
     }
@@ -59,8 +69,11 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
     public void addRegularVoucher(Voucher voucher) {
         checkPublisher(voucher);
         if (voucher.getType() != null && voucher.getType() != 0) throw new IllegalArgumentException("普通券类型错误");
+        if (voucher.getStock()!=null || voucher.getBeginTime()!=null || voucher.getEndTime()!=null)
+            throw new IllegalArgumentException("普通券不能指定秒杀参数");
         voucher.setType(0).setStatus(1);
         if (!save(voucher)) throw new IllegalStateException("保存优惠券失败");
+        voucherListCacheService.invalidate(voucher.getShopId());
     }
 
     @Override
@@ -69,6 +82,7 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
         checkPublisher(voucher);
         if (!Integer.valueOf(1).equals(voucher.getType()) || voucher.getStock() == null || voucher.getStock() <= 0
                 || voucher.getBeginTime() == null || voucher.getEndTime() == null
+                || !voucher.getEndTime().withNano(0).isAfter(java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Shanghai")))
                 || !voucher.getBeginTime().withNano(0).isBefore(voucher.getEndTime().withNano(0)))
             throw new IllegalArgumentException("秒杀活动参数无效");
         voucher.setBeginTime(voucher.getBeginTime().withNano(0));
@@ -93,6 +107,7 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
+                voucherListCacheService.invalidate(voucher.getShopId());
                 try {
                     activity.initialize(id);
                 } catch (RuntimeException e) {

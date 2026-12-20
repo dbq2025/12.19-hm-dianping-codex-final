@@ -22,6 +22,18 @@ public class VoucherController {
 
     // 只接收券本身的字段，不允许通过请求补充商户身份。
     public static class PublishRequest extends Voucher {
+        @com.fasterxml.jackson.annotation.JsonSetter("payValue")
+        public void price(com.fasterxml.jackson.databind.JsonNode n) { setPayValue(integer(n)); }
+        @com.fasterxml.jackson.annotation.JsonSetter("actualValue")
+        public void face(com.fasterxml.jackson.databind.JsonNode n) { setActualValue(integer(n)); }
+        @com.fasterxml.jackson.annotation.JsonSetter("stock")
+        public void units(com.fasterxml.jackson.databind.JsonNode n) { setStock(integer(n).intValue()); }
+        @com.fasterxml.jackson.annotation.JsonSetter("type")
+        public void kind(com.fasterxml.jackson.databind.JsonNode n) { setType(integer(n).intValue()); }
+        private Long integer(com.fasterxml.jackson.databind.JsonNode n) {
+            if (n==null || !n.isIntegralNumber() || !n.canConvertToInt()) throw new IllegalArgumentException("需要整数");
+            return n.longValue();
+        }
         @JsonAnySetter
         public void rejectUnknown(String field, Object value) {
             throw new IllegalArgumentException("不支持的发券字段");

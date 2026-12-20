@@ -64,7 +64,7 @@
       <span class="voucher-icon">券</span>
       <span style="font-weight: bold;">代金券</span>
     </div>
-    <div class="voucher-box" v-for="v in vouchers" :key="v.id" v-if="!isEnd(v)">
+    <div class="voucher-box" v-for="v in vouchers" :key="v.id">
       <div class="voucher-circle">
         <div class="voucher-b"></div>
         <div class="voucher-b"></div>
@@ -77,11 +77,11 @@
       </div>
       <div class="voucher-right">
         <div v-if="v.type" class="seckill-box">
-          <div class="voucher-btn" :class="{'disable-btn': isNotBegin(v) || v.stock < 1}" @click="seckill(v)">限时抢购</div>
-          <div class="seckill-stock">剩余 <span>{{v.stock}}</span> 张</div>
+          <div class="voucher-btn" :class="{'disable-btn': v.saleStatus !== '限时抢购'}" @click="seckill(v)">{{v.saleStatus}}</div>
+          <div class="seckill-stock" v-if="v.stock!=null">剩余 <span>{{v.stock}}</span> 张</div>
           <div class="seckill-time">{{formatTime(v)}}</div>
         </div>
-        <div class="voucher-btn" v-else>仅展示</div>
+        <div class="voucher-btn" v-else @click="buy(v)">{{submitting?"提交中":"立即购买"}}</div>
       </div>
     </div>
   </div>
@@ -195,11 +195,23 @@
         if(m < 10) m = "0" + m
         return m;
       },
-      isNotBegin(v){
-        return new Date(v.beginTime).getTime() > new Date().getTime();
-      },
-      isEnd(v){
-        return new Date(v.endTime).getTime() < new Date().getTime();
+      async buy(v){
+        if(this.submitting) return;
+        if(!token) return location.href="/login.html";
+        this.submitting=true;
+        try {
+          const {data:user}=await axios.get("/user/me");
+          if(token!==sessionStorage.getItem("token")) return location.reload();
+          const key="purchase:"+user.id+":"+v.id;
+          const requestId=sessionStorage.getItem(key)||crypto.randomUUID();
+          sessionStorage.setItem(key,requestId);
+          const {data}=await axios.post("/voucher-order/regular/"+v.id,{requestId});
+          sessionStorage.removeItem(key);
+          if(token===sessionStorage.getItem("token")) location.href="orders.html?id="+data;
+        } catch(error){
+          this.$message.error(String(error)+"，请查看我的订单或重试");
+          this.submitting=false;
+        }
       },
       seckill(v){
         if(this.submitting) return;
@@ -212,18 +224,7 @@
           }, 200);
           return;
         }
-        if(this.isNotBegin(v)){
-          this.$message.error("优惠券抢购尚未开始！")
-          return;
-        }
-        if(this.isEnd(v)){
-          this.$message.error("优惠券抢购已经结束！")
-          return;
-        }
-        if(v.stock < 1){
-          this.$message.error("库存不足，请刷新再试试！")
-          return;
-        }
+        if(v.saleStatus!=="限时抢购") return;
         let id = v.id;
         this.submitting = true;
         axios.post("/voucher-order/seckill/" + id)

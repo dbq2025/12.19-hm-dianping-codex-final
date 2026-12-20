@@ -23,6 +23,10 @@ $project = '替换为脚本输出的 Regression project'
 docker exec "${project}-redis-1" redis-cli GET login:code:13890000990
 ```
 
+## T08 验证入口
+
+沿用 -Browser 全量命令。专用 MySQL 卷执行 T08 增量 SQL，并在试验表演练旧单迁移、重复升级和结构冲突。三档缓存和双店权限使用独立测试数据。浏览器检查发券、普通购买、详情、再次购买和下架。不要连接已有业务库。详见 [T08 任务记录](../docs/T08-商户发券与普通购买.md)。
+
 ## T07 验证入口
 
 运行 `./regression/Test-Hmdp.ps1 -Browser`，需要 Node 22+ 和本地 Chrome。保留 V1 的 A1～A5，新增验证码并发与退出、两店交叉授权、图片归属三组。Chrome 在完成原订单场景后，使用虚构账号从登录页发码，脚本仅在本轮 Redis 内取码，继续验证 403、上传、删除、发布、退出与 401 跳转。关注运行目录的 `browser.log` 和 `regression.log`，不要发布运行目录。

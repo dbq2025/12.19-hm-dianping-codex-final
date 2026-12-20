@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 const dir = process.env.HMDP_REGRESSION_RUN_DIR
 assert.equal(process.env.HMDP_BROWSER_TEST, '1')
 assert.equal(process.env.HMDP_REGRESSION_MODE, 'test')
-const [owner, other, renewed] = readFileSync(0,'utf8').split('\n')
+const [owner, other, renewed, merchant] = readFileSync(0,'utf8').split('\n')
 const profile = join(dir,'chrome')
 const base = 'http://127.0.0.1:18080/'
 const chrome = spawn('C:/Program Files/Google/Chrome/Application/chrome.exe',
@@ -119,6 +119,52 @@ try {
   assert.ok(!(await visible(id)))
   await shot('denied')
   console.log('refresh, list, re-entry, resume, account isolation passed')
+  await session(merchant)
+  await go('info.html')
+  await until(()=>evaluate('!!document.querySelector("a[href*=merchant]")'),'merchant link')
+  await evaluate('document.querySelector("a[href*=merchant]").click()')
+  await until(()=>visible('发布优惠券'),'merchant page')
+  const publish = async type=>{
+    await evaluate('(()=>{const el=document.querySelector("form select");el.value="'+type+'";el.dispatchEvent(new Event("change"))})()')
+    const values=['T08 Chrome '+type,'19.90','30']
+    if(type) values.push('5','2020-01-01T00:00','2035-01-01T00:00')
+    await evaluate('document.querySelectorAll("form input").forEach((el,i)=>{el.value='+JSON.stringify(values)+'[i];el.dispatchEvent(new Event("input",{bubbles:true}))})')
+    await evaluate('document.querySelector(".primary").click()')
+    await until(()=>evaluate('document.querySelector("article")?.innerText.includes("T08 Chrome '+type+'")'),'publish '+type)
+  }
+  await publish(0)
+  await publish(1)
+  await session(other)
+  const buy = async (lost=false)=>{
+    await go('shop-detail.html?id=1')
+    await until(()=>visible('T08 Chrome 0'),'normal card')
+    for(const [title,state] of [['T08 ended','已结束'],['T08 preview','预告'],['T08 sold','售罄']]){
+      assert.ok(await evaluate('[...document.querySelectorAll(".voucher-box")].some(x=>x.innerText.includes("'+title+'") && x.querySelector(".disable-btn")?.innerText.includes("'+state+'"))'))
+    }
+    const clickBuy='[...document.querySelectorAll(".voucher-box")].find(x=>x.innerText.includes("T08 Chrome 0")).querySelector(".voucher-btn").click()'
+    if(lost){
+      await evaluate('axios.interceptors.response.use(r=>{if(typeof r.data==="string"){sessionStorage.setItem("lostOrder",r.data);throw "模拟响应丢失"}return r});true')
+      await evaluate(clickBuy)
+      await until(()=>evaluate('!!sessionStorage.getItem("lostOrder")'),'lost response')
+      await go('shop-detail.html?id=1&retry=1')
+      await until(()=>visible('T08 Chrome 0'),'retry card')
+    }
+    await evaluate(clickBuy)
+    await until(()=>visible('成交价'),'normal detail')
+    assert.ok(await visible('19.90'))
+    return evaluate('location.search')
+  }
+  const first=await buy(true)
+  assert.equal(first,'?id='+await evaluate('sessionStorage.getItem("lostOrder")'))
+  await call('Page.reload')
+  await until(()=>visible('成交价'),'normal refresh')
+  assert.notEqual(await buy(),first)
+  await session(merchant)
+  await go('merchant.html')
+  await until(()=>visible('T08 Chrome 0'),'manage')
+  await evaluate('window.confirm=()=>true;document.querySelectorAll("article button")[1].click()')
+  await until(()=>evaluate('document.querySelectorAll("article")[1]?.innerText.includes("已下架")'),'off shelf')
+  console.log('T08 merchant, regular orders, refresh, repeat and close passed')
   // 使用隔离 Redis 取本轮测试码，凭证不写入截图和日志。
   await session('')
   await go('login.html')

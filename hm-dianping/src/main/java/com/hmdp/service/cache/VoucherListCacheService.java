@@ -65,6 +65,15 @@ public class VoucherListCacheService {
 
 
     // 通过商户ID获取商户的秒杀优惠券列表
+    public void invalidate(long shopId) {
+        voucherListCache.invalidate(shopId);
+        try {
+            stringRedisTemplate.delete(CACHE_VOUCHER_LIST_KEY + shopId);
+        } catch (RuntimeException e) {
+            org.slf4j.LoggerFactory.getLogger(getClass()).warn("门店券列表失效失败 {}",shopId);
+        }
+    }
+
     public List<Voucher> getVoucherByShopId(Long shopId) {
         String mode = cacheProperties.getMode();
         switch (mode.toLowerCase(Locale.ROOT)) {
