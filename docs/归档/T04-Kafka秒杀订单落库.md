@@ -2,7 +2,7 @@
 
 2026-12-19 · T04-20261219-01 · main@d4345e2 · **原计划已批准，实施记录见文末**
 
-目标是让 [T01 对账](T01-秒杀落库基线.md) 在原 10 秒期限内通过，并证明重复消费、事务失败、坏消息和提交后重启都有可核验结果。对应[总计划](黑马点评二次开发与验收计划.md) T04、A1、A3 和 A4 的暂停消费部分。语雀第 18、27 篇供参考。
+目标是让 [T01 对账](T01-秒杀落库基线.md) 在原 10 秒期限内通过，并证明重复消费、事务失败、坏消息和提交后重启都有可核验结果。对应[总计划](../黑马点评二次开发与验收计划.md) T04、A1、A3 和 A4 的暂停消费部分。语雀第 18、27 篇供参考。
 
 ## 设计依据
 
@@ -12,7 +12,7 @@
 | [T02](T02-秒杀建单事务与幂等.md) 运行 20261219161520847-31960，同号并发 1 次建单、19 次重放，同人异号 1 成功、19 限购，插入异常和锁超时均回滚 | 只调用既有 createVoucherOrder 事务入口，重放沿用原号 |
 | [T03](T03-秒杀活动与预扣.md) 运行 20261219170813555-14300，21 过 1 失败。同人 20 次一个原号一次发送调用，T01 仍缺 5 单 | 从预扣取原号和受理时间，分开发送确认、建单和消费确认 |
 
-[生产者](../hm-dianping/src/main/java/com/hmdp/service/impl/VoucherOrderServiceImpl.java) 发送实体 toString，[消费者](../hm-dianping/src/main/java/com/hmdp/consumer/SeckillVoucherConsumer.java) 注解被注释且强转实体。[KafkaConfig](../hm-dianping/src/main/java/com/hmdp/config/KafkaConfig.java) 旧示例含硬编码和 Jackson 反序列化器导入，不能直接取消注释。pom 声明 Spring Kafka 2.9.13、kafka-clients 2.6.0，先核对实际运行依赖和监听启动，出现兼容问题记录具体错误，升级依赖另行确认。
+[生产者](../../hm-dianping/src/main/java/com/hmdp/service/impl/VoucherOrderServiceImpl.java) 发送实体 toString，[消费者](../../hm-dianping/src/main/java/com/hmdp/consumer/SeckillVoucherConsumer.java) 注解被注释且强转实体。[KafkaConfig](../../hm-dianping/src/main/java/com/hmdp/config/KafkaConfig.java) 旧示例含硬编码和 Jackson 反序列化器导入，不能直接取消注释。pom 声明 Spring Kafka 2.9.13、kafka-clients 2.6.0，先核对实际运行依赖和监听启动，出现兼容问题记录具体错误，升级依赖另行确认。
 
 ## 审批边界
 
@@ -24,7 +24,7 @@
 2. **统一消息。** 沿用 seckill-voucher-order，使用独立的版本化消费组，重启复用同组。键为订单号字符串，值为 UTF-8 JSON，固定 version=1、orderId、userId、voucherId、acceptedAt。三个 ID 用正十进制字符串，acceptedAt 为 Redis 受理毫秒时间，沿用 Lua 返回的原始时间。收发使用字符串序列化，在监听内显式解析和校验版本、必填字段、范围、键值一致性。旧 toString 不猜测转换，隔离保留。开发环境旧数据切换另审。
 3. **处理发送结果。** 仅首次预扣调用带键 send，处理同步异常、异步失败和成功回调。受理后仍返回原号，发送异常保留待核查记录，不退库存、不生成新号。记录发送尝试、结果和脱敏错误。broker 成功只表示消息已写入。回调更新须匹配原单，迟到失败不得覆盖成功或建单结果。
 4. **接通一个监听器。** 禁用自动提交，采用单条 RECORD 模式，正常返回后由容器提交位点。有效消息校验预扣归属，已存在的数据库结果优先核对三元组，无可信预扣且无结果时禁止凭消息创建。活动已结束或下架不否定此前有效受理。调用 T02 事务，CREATED 和同内容 REPLAY 均可完成。提交后按原号更新 Redis，再正常返回。异常向外抛出，不吞异常或提前确认。MySQL 已提交而 Redis 更新失败时重投走 REPLAY。
-5. **保留重复点击能力。** [Lua](../hm-dianping/src/main/resources/seckill.lua) 当前依赖 pending 的长度和时间分数。拟让 pending 表示尚未建单的预扣，增加已建单索引，成功后用 Lua 幂等转移并保留原时间。两索引互斥，排除占位后合计等于明细数。用户映射和明细保留，重复点击从对应索引核验原号。发送回调不移动索引。旧键缺新结构时暂停核对，不自动覆盖库存。
+5. **保留重复点击能力。** [Lua](../../hm-dianping/src/main/resources/seckill.lua) 当前依赖 pending 的长度和时间分数。拟让 pending 表示尚未建单的预扣，增加已建单索引，成功后用 Lua 幂等转移并保留原时间。两索引互斥，排除占位后合计等于明细数。用户映射和明细保留，重复点击从对应索引核验原号。发送回调不移动索引。旧键缺新结构时暂停核对，不自动覆盖库存。
 6. **限制重试并保留坏消息。** 瞬时锁冲突、连接异常等拟首次加 2 次有限重试。格式错误、身份冲突、限购、终止、无库存等不盲目重试。不可处理或重试耗尽时写专用隔离主题，保留原始载荷、源主题、分区、位点、原因和次数。确认隔离写入成功后才允许越过原记录，隔离写入失败须阻止位点前移并告警，不能跳过同分区记录。按源坐标识别重复隔离。提供内部按坐标选择、校验后沿用原号重放的入口，拒绝直接重放非法消息。隔离不等于终止，不释放资格。
 
 ## 验收与证据
@@ -38,16 +38,16 @@
 | 发送异常与暂停 | 分别注入同步抛错、异步失败、迟到回调，核对记录不丢、无错误回退。真实暂停消费后恢复，验证原单可追踪。区分注入与真实停机 |
 | 隔离和重放 | 非法 JSON、旧格式、未知版本、键不符、同号冲突均不建新单。隔离成功后同分区后续合法消息可处理。隔离发送失败时验证位点未越过。可恢复错误耗尽后按原号重放，重复操作无重复扣减 |
 
-从仓库根执行 `pwsh -NoProfile -File ./regression/Test-Hmdp.ps1`。在[回归入口](../hm-dianping/src/test/java/com/hmdp/HmdpRegressionTest.java)保留原 22 组业务覆盖并增加专项验证。隔离探针独立于业务消费组。记录运行编号、退出码、订单与库存对账、重试与位点变化，原始报告在 hm-dianping/target/regression/运行编号/regression.log，过程追加 docs/codex-work.log。
+从仓库根执行 `pwsh -NoProfile -File ./regression/Test-Hmdp.ps1`。在[回归入口](../../hm-dianping/src/test/java/com/hmdp/HmdpRegressionTest.java)保留原 22 组业务覆盖并增加专项验证。隔离探针独立于业务消费组。记录运行编号、退出码、订单与库存对账、重试与位点变化，原始报告在 hm-dianping/target/regression/运行编号/regression.log，过程追加 docs/codex-work.log。
 
 隔离不明、迁移失败、依赖阻塞或资源归属不明时停止相关操作，保留脱敏证据。每轮复核专用资源回收。失败按原断言排查重跑，不靠放宽对账通过。按证据更新本页、交接和总计划，分别报告 T04、A1、A3，A4 和 V1 不提前宣告完成。汇报后等本地提交审批。
 
 ## 实施记录 · T04-20261219-02
 
-- [消息发送](../hm-dianping/src/main/java/com/hmdp/service/impl/VoucherOrderServiceImpl.java)使用原单号作键，JSON v1 的 acceptedAt 直接取自 Lua，ID 保留十进制字符串。delivery 表示发送状态，pending 与 created 表示预扣是否已完成建单确认。发送异常不回补。预扣后、实际发送前退出仍需 T05 对账。
-- [监听配置](../hm-dianping/src/main/java/com/hmdp/config/KafkaConfig.java)复用 Spring Kafka 地址，消费组 hmdp-seckill-v1，按 RECORD 确认。监听默认关闭，隔离测试通过注册表显式启停。未升级 Spring Kafka 2.9.13 或 kafka-clients 2.6.0。开发库无迁移，旧活动缺新索引会暂停，不可直接打开开发环境消费。
-- [消费](../hm-dianping/src/main/java/com/hmdp/consumer/SeckillVoucherConsumer.java)核对原始身份、时间和 T02 结果，数据库提交后才转移 Redis 索引。[死信隔离](../hm-dianping/src/main/java/com/hmdp/consumer/OrderQuarantine.java)按原主题、分区和位点标识，写入 seckill-voucher-order.DLT 并等待确认。内部 replay 需提供匹配的源坐标和死信记录，无 HTTP 入口。隔离不释放资格。
-- [专项测试](../hm-dianping/src/test/java/com/hmdp/KafkaRegression.java)用独立探针及消费组位点核对单分区隔离环境。回归后半段暂停业务监听运行 T03 故障样本，避免测试主动破坏 Redis 时并发建单。原始报告位于 hm-dianping/target/regression/运行编号/regression.log，崩溃子进程另见同目录 child.log。
+- [消息发送](../../hm-dianping/src/main/java/com/hmdp/service/impl/VoucherOrderServiceImpl.java)使用原单号作键，JSON v1 的 acceptedAt 直接取自 Lua，ID 保留十进制字符串。delivery 表示发送状态，pending 与 created 表示预扣是否已完成建单确认。发送异常不回补。预扣后、实际发送前退出仍需 T05 对账。
+- [监听配置](../../hm-dianping/src/main/java/com/hmdp/config/KafkaConfig.java)复用 Spring Kafka 地址，消费组 hmdp-seckill-v1，按 RECORD 确认。监听默认关闭，隔离测试通过注册表显式启停。未升级 Spring Kafka 2.9.13 或 kafka-clients 2.6.0。开发库无迁移，旧活动缺新索引会暂停，不可直接打开开发环境消费。
+- [消费](../../hm-dianping/src/main/java/com/hmdp/consumer/SeckillVoucherConsumer.java)核对原始身份、时间和 T02 结果，数据库提交后才转移 Redis 索引。[死信隔离](../../hm-dianping/src/main/java/com/hmdp/consumer/OrderQuarantine.java)按原主题、分区和位点标识，写入 seckill-voucher-order.DLT 并等待确认。内部 replay 需提供匹配的源坐标和死信记录，无 HTTP 入口。隔离不释放资格。
+- [专项测试](../../hm-dianping/src/test/java/com/hmdp/KafkaRegression.java)用独立探针及消费组位点核对单分区隔离环境。回归后半段暂停业务监听运行 T03 故障样本，避免测试主动破坏 Redis 时并发建单。原始报告位于 hm-dianping/target/regression/运行编号/regression.log，崩溃子进程另见同目录 child.log。
 
 | 运行编号 | 通过 / 失败 | 观察 |
 | --- | --- | --- |

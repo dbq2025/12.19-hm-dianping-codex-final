@@ -225,6 +225,9 @@ public final class HmdpRegressionTest {
         if (failed != 0) throw new AssertionError("No listener");
         verify("seckill reservations match MySQL orders and stock", this::seckillPersistence);
         verify("T04 sends, pause, duplicate and replay", this::sendAndPause);
+        if ("1".equals(System.getenv("HMDP_BROWSER_TEST"))) {
+            verify("T06 browser A5", this::browserOrders);
+        }
         verify("T04 isolation and rollback", () -> new KafkaRegression(context).isolation(addVoucher("T04 quarantine")));
         listeners.getListenerContainer("seckill-v1").stop();
         verify("T04 crash before offset commit", () -> new KafkaRegression(context).restart(addVoucher("T04 restart")));
@@ -240,6 +243,8 @@ public final class HmdpRegressionTest {
         verify("T03 initialization interruptions and close race", this::interruptActivity);
         verify("T03 bounds and shutdown", this::bounds);
         verify("T03 duplicate and missing keys", this::duplicates);
+        verify("T06 long ID and owner isolation", this::orderView);
+        verify("T06 termination, retry and pagination", this::orderPages);
         verify("Redis interruption and recovery", this::redisRecovery);
         verify("MySQL interruption and recovery", this::mysqlRecovery);
         System.out.printf("REGRESSION TOTAL: %d passed, %d failed%n", passed, failed);
@@ -613,9 +618,106 @@ public final class HmdpRegressionTest {
         }
     }
 
+    private void browserOrders() throws Exception {
+        org.springframework.kafka.listener.MessageListenerContainer listener = listeners.getListenerContainer("seckill-v1");
+        listener.stop();
+        try {
+            long voucher = addVoucher("T06 Browser");
+            Account owner = login(163), other = login(164), renewed = login(163);
+            String counter = "icr:order:" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy:MM:dd"));
+            String count = redis.opsForValue().get(counter);
+            if (count != null && Long.parseLong(count) % 2 != 0) redis.opsForValue().increment(counter);
+            Path dir = Paths.get(System.getenv("HMDP_REGRESSION_RUN_DIR"));
+            Process browser = new ProcessBuilder("node","../regression/orders-browser.mjs")
+                    .redirectErrorStream(true).redirectOutput(dir.resolve("browser.log").toFile()).start();
+            try {
+                try (java.io.OutputStream input = browser.getOutputStream()) {
+                    input.write((owner.token+"\n"+other.token+"\n"+renewed.token).getBytes("UTF-8"));
+                }
+                Path signal = dir.resolve("resume");
+                await(() -> Files.exists(signal) || !browser.isAlive(), 100);
+                assertTrue(Files.exists(signal), "Browser stopped before resume, see browser.log");
+                String id = new String(Files.readAllBytes(signal),"UTF-8");
+                assertEquals(id,redis.opsForHash().get("seckill:buyers:"+voucher,""+owner.id));
+                assertEquals(0,database.queryForObject("SELECT COUNT(*) FROM tb_voucher_order WHERE id=?",Integer.class,id).intValue());
+                listener.start();
+                assertTrue(browser.waitFor(65,TimeUnit.SECONDS));
+                assertEquals(0,browser.exitValue(),"See browser.log");
+                assertEquals(id,database.queryForObject("SELECT id FROM tb_voucher_order WHERE user_id=? AND voucher_id=?",
+                        String.class,owner.id,voucher));
+                assertFalse(redis.opsForHash().hasKey("seckill:mine:"+owner.id,id));
+                System.out.println("T06 browser, Redis and SQL matched order="+id);
+            } finally {
+                if (browser.isAlive()) browser.destroyForcibly();
+            }
+        } finally {
+            if (!listener.isRunning()) listener.start();
+        }
+    }
+
+    private void orderView() {
+        Account owner = login(161), other = login(162);
+        long v = addVoucher("T06 owner");
+        long id = 9007199254740993L;
+        String path = "/voucher-order/" + id;
+        assertTrue(activity.reserve(v,owner.id,id).startsWith("NEW:"));
+        assertEquals("OLD:"+id,activity.reserve(v,owner.id,id));
+        JsonNode accepted = success(reserve(v,owner));
+        assertTrue(accepted.isTextual(), "Accepted order ID must be a JSON string");
+        assertEquals(""+id,accepted.textValue());
+        ResponseEntity<JsonNode> detail = request(HttpMethod.GET,path,owner,null);
+        assertEquals("no-store",detail.getHeaders().getCacheControl());
+        assertEquals("PROCESSING",success(detail).path("status").asText());
+        assertEquals(""+id,success(detail).path("orderId").textValue());
+        assertEquals(""+v,success(detail).path("voucherId").textValue());
+        assertEquals(401,request(HttpMethod.GET,"/voucher-order/mine",null,null).getStatusCodeValue());
+        expectFailure(request(HttpMethod.GET,"/voucher-order/99999999",other,null),"不可见");
+        assertEquals(401,request(HttpMethod.GET,path,null,null).getStatusCodeValue());
+        expectFailure(request(HttpMethod.GET,path+"?userId="+owner.id,other,null),"不可见");
+        assertEquals(0,get("/voucher-order/mine?userId="+owner.id,other).path("items").size());
+        redis.opsForHash().put("seckill:delivery:"+v,id+":review","LIMIT");
+        assertEquals("REVIEW",get(path,owner).path("status").asText());
+        context.getBean(IVoucherOrderService.class).createVoucherOrder(order(v,id,owner.id));
+        assertEquals("UNPAID",get(path,owner).path("status").asText());
+        assertEquals(1,get("/voucher-order/mine",owner).path("items").size());
+        expectFailure(request(HttpMethod.GET,path,other,null),"不可见");
+    }
+
+    private void orderPages() {
+        Account a = login(165);
+        long v = addVoucher("T06 pages");
+        String key = "seckill:mine:"+a.id;
+        redis.opsForValue().set(key,"invalid");
+        assertEquals("UNAVAILABLE",activity.reserve(v,a.id,860000));
+        assertEquals("5",redis.opsForValue().get("seckill:stock:"+v));
+        redis.delete(key);
+        v = addVoucher("T06 retry");
+        assertTrue(activity.reserve(v,a.id,860001).startsWith("NEW:"));
+        redis.opsForHash().put("seckill:delivery:"+v,"860001:review","LIMIT");
+        assertEquals("RELEASED",context.getBean(SeckillRecovery.class).command(""+v,"terminate","860001","confirmed"));
+        assertFalse(redis.hasKey(key));
+        assertTrue(activity.reserve(v,a.id,860002).startsWith("NEW:"));
+        assertEquals("FAILED",get("/voucher-order/860001",a).path("status").asText());
+        assertEquals("PROCESSING",get("/voucher-order/860002",a).path("status").asText());
+        for (int i=0;i<19;i++) database.update(
+                "INSERT INTO tb_seckill_order_result(order_id,user_id,voucher_id,result,reason) VALUES(?,?,?,'TERMINATED','fixture')",
+                859900+i,a.id,v);
+        JsonNode page = get("/voucher-order/mine",login(165));
+        assertEquals(20,page.path("items").size());
+        assertEquals("860002",page.at("/items/0/orderId").textValue());
+        assertEquals("859901",page.path("next").textValue());
+        JsonNode last = get("/voucher-order/mine?before="+page.path("next").asText(),a);
+        assertEquals(1,last.path("items").size());
+        assertEquals("859900",last.at("/items/0/orderId").textValue());
+    }
+
     private void redisRecovery() throws Exception {
         assertEquals(1, get("/shop/1", null).path("id").asInt());
-        verifyRecovery("redis", "/shop/1", 5000, 15, this::voucherCreationWhileRedisIsDown);
+        Account owner = login(165);
+        verifyRecovery("redis", "/shop/1", 5000, 15, () -> {
+            voucherCreationWhileRedisIsDown();
+            assertOutageResponse("orders-redis",5000,()->request(HttpMethod.GET,"/voucher-order/mine",owner,null));
+        });
         activity.initialize(outageId);
         assertEquals("5", redis.opsForValue().get(SECKILL_STOCK_KEY + outageId));
     }
@@ -698,7 +800,7 @@ public final class HmdpRegressionTest {
         int i = 0;
         for (long time : new long[]{start-1,start,end-1,end}) {
             String fixed = lua.replace("local now = clock[1]*1000 + math.floor(clock[2]/1000)", "local now = " + time);
-            String result = redis.execute(new DefaultRedisScript<>(fixed,String.class), keys,
+            String result = redis.execute(new DefaultRedisScript<>(fixed,String.class), SeckillActivity.userKeys(id,""+(100+i)),
                     "reserve",""+id,""+(100+i),""+(9007199254740993L+i));
             assertEquals(new String[]{"EARLY","NEW","NEW","ENDED"}[i++], result.split(":")[0]);
         }
@@ -798,7 +900,10 @@ public final class HmdpRegressionTest {
     }
     private void mysqlRecovery() throws Exception {
         assertEquals(10, get("/shop-type/list", null).size());
-        verifyRecovery("mysql", "/shop-type/list", 38000, 30, () -> {});
+        Account owner = login(165);
+        verifyRecovery("mysql", "/shop-type/list", 38000, 30, () ->
+                expectFailure(request(HttpMethod.GET,"/voucher-order/mine",owner,null),"暂时无法确认"));
+        assertTrue(get("/voucher-order/mine",owner).path("items").isArray());
     }
 
     private void verifyRecovery(String dependency, String path, int outageMilliseconds, int recoverySeconds, Scenario duringOutage) {
@@ -904,6 +1009,12 @@ public final class HmdpRegressionTest {
                 Thread.sleep(wait);
                 for(int i=0;i<3;i++) job.scan(v);
             }
+            // JVM sleep and Redis TIME may progress at different rates on Docker Desktop.
+            await(() -> {
+                job.scan(v);
+                for (int i=0;i<4;i++) if (!"LIMIT".equals(delivery(v,(851000+i)+":review"))) return false;
+                return true;
+            }, 5);
             assertEquals(start+12,sends.size());
             for(int i=0;i<4;i++) {
                 assertEquals("LIMIT",delivery(v,(851000+i)+":review"));

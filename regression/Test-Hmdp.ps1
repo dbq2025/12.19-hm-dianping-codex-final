@@ -1,5 +1,6 @@
 param(
     [switch]$Serve,
+    [switch]$Browser,
     [string]$JavaHome = 'E:\develop\jdk8\jdk8u502-b07',
     [string]$MavenWork
 )
@@ -30,7 +31,9 @@ $envFile = Join-Path $runDirectory 'test.env'
 $compose = @('compose', '-p', $project, '--env-file', $envFile,
     '-f', (Join-Path $workspace 'compose.yaml'), '-f', (Join-Path $PSScriptRoot 'compose.yaml'))
 
+if ($Browser -and $Serve) { throw 'Choose either Serve or Browser' }
 $testEnvironment = @{
+    HMDP_BROWSER_TEST = $(if ($Browser) { '1' } else { '0' })
     JAVA_HOME = $JavaHome
     Path = "$(Join-Path $JavaHome 'bin');$env:Path"
     TEMP = Join-Path $runDirectory 'tmp'
@@ -71,7 +74,7 @@ try {
     docker @compose up -d --pull never --wait --wait-timeout 100
     if ($LASTEXITCODE -ne 0) { throw 'Isolated dependency startup failed' }
 
-    if ($Serve) {
+    if ($Serve -or $Browser) {
         $frontend = (Join-Path $workspace 'hmdp-nginx/html/hmdp').Replace('\', '/')
         $mimeTypes = (Join-Path $workspace 'hmdp-nginx/conf/mime.types').Replace('\', '/')
         @"
@@ -110,6 +113,16 @@ http {
         if ($LASTEXITCODE -ne 0) { $exitCode = 1 }
     }
     Pop-Location
+    if ($Browser) {
+        $profilePath = Join-Path $runDirectory 'chrome'
+        if (Test-Path -LiteralPath $profilePath) {
+            $profileDir = Get-Item -LiteralPath $profilePath
+            $expected = Join-Path $backend "target/regression/$runId/chrome"
+            if ($profileDir.FullName -eq [IO.Path]::GetFullPath($expected) -and !$profileDir.LinkType) {
+                Remove-Item -LiteralPath $profileDir.FullName -Recurse -Force
+            }
+        }
+    }
     foreach ($name in $savedEnvironment.Keys) {
         [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process')
     }
