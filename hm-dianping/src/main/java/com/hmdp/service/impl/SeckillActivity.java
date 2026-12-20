@@ -34,17 +34,23 @@ public class SeckillActivity {
                 "seckill:created:" + id, "seckill:delivery:" + id);
     }
 
+    public static List<String> userKeys(long voucher, String user) {
+        List<String> keys = new ArrayList<>(keys(voucher));
+        keys.add("seckill:mine:" + user);
+        return keys;
+    }
+
     public String reserve(long voucher, long user, long id) {
-        return redis.execute(script, keys(voucher), "reserve", "" + voucher, "" + user, "" + id);
+        return redis.execute(script, userKeys(voucher, "" + user), "reserve", "" + voucher, "" + user, "" + id);
     }
 
     public boolean update(String op, long voucher, long user, long id, long time, String status) {
-        return "OK".equals(redis.execute(script, keys(voucher), op, "" + voucher, "" + user,
+        return "OK".equals(redis.execute(script, userKeys(voucher, "" + user), op, "" + voucher, "" + user,
                 "" + id, "" + time, status));
     }
 
     String recover(long voucher, String... args) {
-        return redis.execute(script, keys(voucher), (Object[]) args);
+        return redis.execute(script, args.length > 2 ? userKeys(voucher, args[2]) : keys(voucher), (Object[]) args);
     }
 
     public void pending(long id) {

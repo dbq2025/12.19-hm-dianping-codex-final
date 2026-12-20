@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>我的订单 · 黑马点评</title>
+  <style>
+    * { box-sizing:border-box }
+    body { margin:0; background:#f7f7f7; color:#28231f; font:15px/1.6 system-ui,sans-serif }
+    main { max-width:600px; margin:auto; padding:20px 16px }
+    nav, .row { display:flex; align-items:center; justify-content:space-between }
+    a, button { color:#b83910; text-decoration:none; font:inherit }
+    button { background:white; border:1px solid #efddd5; border-radius:20px; padding:6px 16px; cursor:pointer }
+    h1 { margin:20px 0 12px; font-size:25px }
+    article { background:white; padding:18px; border-radius:14px; margin:12px 0; box-shadow:0 2px 10px #38210908 }
+    strong { color:#b83910 }
+    p { color:#655b56; overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
+    [v-cloak] { display:none }
+  </style>
+</head>
+<body>
+<main id="app" v-cloak>
+  <nav>
+    <a :href="id ? 'orders.html' : 'info.html'">‹ {{ id ? '我的订单' : '个人主页' }}</a>
+    <button @click="load()" :disabled="busy">刷新</button>
+  </nav>
+  <h1>{{ id ? '订单详情' : '我的订单' }}</h1>
+  <p v-if="notice" role="status">{{notice}}</p>
+  <article v-for="item in items" :key="item.orderId">
+    <div class="row"><b>秒杀券 #{{item.voucherId}}</b><strong>{{labels[item.status]}}</strong></div>
+    <p>订单号 {{item.orderId}}</p>
+    <a v-if="!id" :href="'orders.html?id=' + item.orderId">查看详情 ›</a>
+    <p v-else>{{tips[item.status]}}</p>
+  </article>
+  <button v-if="next" :disabled="busy" @click="load(next)">加载更多</button>
+</main>
+<script src="./js/vue.js"></script>
+<script src="./js/axios.min.js"></script>
+<script src="./js/common.js"></script>
+<script>
+  const id = util.getUrlParam("id");
+  const labels = {PROCESSING:"处理中", REVIEW:"待核查", FAILED:"建单失败", UNPAID:"待付款",
+    PAID:"已支付", USED:"已核销", CANCELLED:"已取消", REFUNDING:"退款中", REFUNDED:"已退款"};
+  const tips = {PROCESSING:"正在确认建单结果，请勿重复提交。", REVIEW:"订单需要进一步核查，请稍后回来查看。",
+    FAILED:"本次未能建单。", UNPAID:"已成功建单，当前版本暂未开放支付。"};
+  let timer, generation = 0;
+  new Vue({
+    el:"#app",
+    data:{id, labels, tips, items:[], next:null, busy:false, notice:""},
+    created() {
+      window.addEventListener("pagehide", () => {
+        clearTimeout(timer);
+        generation++;
+        this.items = [];
+        this.notice = "";
+      });
+      window.addEventListener("pageshow", e => { if (e.persisted) location.reload(); });
+      if (!token) return location.replace("login.html");
+      if (id && !/^[1-9]\d{0,18}$/.test(id)) return this.notice = "订单不可见";
+      if (util.getUrlParam("accepted")) {
+        this.notice = "抢购请求已受理，正在查询结果";
+        history.replaceState(null, "", "orders.html?id=" + id);
+      }
+      this.load();
+    },
+    methods:{
+      async load(before, attempt = 1) {
+        clearTimeout(timer);
+        if (token !== sessionStorage.getItem("token")) return location.reload();
+        const current = ++generation;
+        this.busy = true;
+        try {
+          const path = id || ("mine" + (before ? "?before=" + before : ""));
+          const {data} = await axios.get("/voucher-order/" + path);
+          if (current !== generation) return;
+          if (token !== sessionStorage.getItem("token")) return location.reload();
+          this.items = id ? [data] : (before ? this.items.concat(data.items) : data.items);
+          this.next = data.next;
+          this.notice = this.items.length ? "" : "暂无秒杀订单";
+          if (id && data.status === "PROCESSING") {
+            if (attempt < 10) timer = setTimeout(() => this.load(null, attempt + 1), 2000);
+            else this.notice = "仍在处理，请稍后到我的订单查看";
+          }
+        } catch (error) {
+          if (current !== generation) return;
+          if (!before) this.items = [];
+          this.notice = error === "订单不可见" || error === "请先登录" ? error : "暂时无法查询，请稍后刷新";
+        } finally {
+          if (current === generation) this.busy = false;
+        }
+      }
+    }
+  });
+</script>
+</body>
+</html>

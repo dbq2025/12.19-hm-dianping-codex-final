@@ -54,14 +54,14 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         Long userId = UserHolder.getUser().getId();
         long orderId = redisIdWorker.nextId("order");
         String result = activity.reserve(voucherId, userId, orderId);
-        if (result != null && result.startsWith("OLD:")) return Result.ok(Long.valueOf(result.substring(4)));
+        if (result != null && result.startsWith("OLD:")) return Result.ok(result.substring(4));
         if ("EMPTY".equals(result)) return Result.fail("库存不足");
         if ("EARLY".equals(result)) return Result.fail("活动未开始");
         if ("ENDED".equals(result)) return Result.fail("活动已结束");
         if (result == null || !result.startsWith("NEW:")) return Result.fail("秒杀库存暂不可用");
         long time = Long.parseLong(result.substring(4));
         publish(voucherId,userId,orderId,time,"0");
-        return Result.ok(orderId);
+        return Result.ok(Long.toString(orderId));
     }
 
     public void publish(Long voucherId, Long userId, long orderId, long time, String generation) {

@@ -81,7 +81,7 @@
           <div class="seckill-stock">剩余 <span>{{v.stock}}</span> 张</div>
           <div class="seckill-time">{{formatTime(v)}}</div>
         </div>
-        <div class="voucher-btn" v-else>抢购</div>
+        <div class="voucher-btn" v-else>仅展示</div>
       </div>
     </div>
   </div>
@@ -150,6 +150,7 @@
     data: {
       util,
       shop: {},
+      submitting: false,
       vouchers: []
     },
     created() {
@@ -159,6 +160,9 @@
       this.queryShopById(shopId);
       // 查询优惠券信息
       this.queryVoucher(shopId);
+    },
+    mounted() {
+      window.addEventListener("pageshow", () => { this.submitting = false; });
     },
     methods: {
       goBack() {
@@ -198,6 +202,8 @@
         return new Date(v.endTime).getTime() < new Date().getTime();
       },
       seckill(v){
+        if(this.submitting) return;
+        if(token !== sessionStorage.getItem("token")) return location.reload();
         if(!token){
           this.$message.error("请先登录")
           // 未登录，跳转
@@ -219,13 +225,17 @@
           return;
         }
         let id = v.id;
-        // 秒杀抢购
+        this.submitting = true;
         axios.post("/voucher-order/seckill/" + id)
         .then(({data}) => {
-          // 抢购成功，这里输出订单id，支付功能TODO
-          this.$message.success("抢购成功，订单id：" + data)
+          if(token !== sessionStorage.getItem("token")) return location.reload();
+          location.href = "orders.html?id=" + encodeURIComponent(data) + "&accepted=1";
         })
-        .catch(this.$message.error)
+        .catch(error => {
+          this.submitting = false;
+          this.$message.error(typeof error === "string" && error !== "服务器异常"
+            ? error : "暂时无法确认结果，请稍后到我的订单查看");
+        })
       }
     }
   })

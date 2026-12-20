@@ -2,6 +2,13 @@ package com.hmdp.controller;
 
 
 import com.hmdp.dto.Result;
+import com.hmdp.service.impl.SeckillOrderQuery;
+import com.hmdp.utils.UserHolder;
+import org.springframework.dao.DataAccessException;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import javax.servlet.http.HttpServletResponse;
 import com.hmdp.service.IVoucherOrderService;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -24,6 +31,27 @@ public class VoucherOrderController {
 
     @Resource
     private IVoucherOrderService voucherOrderService;
+
+    @Resource
+    private SeckillOrderQuery query;
+
+    @GetMapping("mine")
+    public Result mine(@RequestParam(value = "before", required = false) Long before, HttpServletResponse response) {
+        response.setHeader("Cache-Control", "no-store");
+        if (before != null && before <= 0) return Result.fail("分页参数无效");
+        return query.mine(UserHolder.getUser().getId(), before);
+    }
+
+    @GetMapping("{orderId}")
+    public Result detail(@PathVariable("orderId") long id, HttpServletResponse response) {
+        response.setHeader("Cache-Control", "no-store");
+        return query.detail(UserHolder.getUser().getId(), id);
+    }
+
+    @ExceptionHandler(DataAccessException.class)
+    public Result unavailable() {
+        return Result.fail("暂时无法确认订单状态，请稍后到我的订单查看");
+    }
 
     @PostMapping("seckill/{id}")
     public Result seckillVoucher(@PathVariable("id") Long voucherId) {

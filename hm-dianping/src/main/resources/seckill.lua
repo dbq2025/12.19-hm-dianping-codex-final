@@ -1,9 +1,18 @@
--- KEYS: activity, stock, buyers, records, pending, pause, legacy buyers, created, delivery
+-- KEYS: activity, stock, buyers, records, pending, pause, legacy buyers, created, delivery, user index (order operations)
 local activity, stock, buyers, records, pending, pause, legacy, created, delivery = unpack(KEYS)
 local op, voucher, user, id = unpack(ARGV)
 local function stop()
     if op ~= 'audit' then redis.call('set', pause, '1', 'NX') end
     return 'UNAVAILABLE'
+end
+local mine = KEYS[10]
+if op == 'reserve' or op == 'complete' or op == 'release' then
+    if not mine then return stop() end
+    local kind = redis.call('type',mine).ok
+    if kind ~= 'none' and kind ~= 'hash' then return stop() end
+    local indexed = redis.call('hget',mine,id)
+    if indexed and indexed ~= voucher then return stop() end
+    if indexed and op == 'reserve' and redis.call('hget',buyers,user) ~= id then return stop() end
 end
 if op == 'close' then
     redis.call('set', pause, 'closed')
@@ -20,6 +29,7 @@ if op == 'check' or op == 'complete' or op == 'delivery' then
     if op == 'complete' and not done then
         redis.call('zadd',created,time,id)
         redis.call('zrem',pending,id)
+        redis.call('hdel',mine,id)
         redis.call('hdel',delivery,id..':review',id..':next')
     elseif op == 'delivery' then
         local generation = redis.call('hget',delivery,id..':retries') or '0'
@@ -73,6 +83,7 @@ if recovery then
         redis.call('hdel',buyers,user)
         redis.call('hdel',records,id)
         redis.call('zrem',pending,id)
+        redis.call('hdel',mine,id)
         redis.call('hset',delivery,id..':released',user..':'..voucher..':'..time)
         redis.call('hdel',delivery,id..':review',id..':next')
         return 'RELEASED'
@@ -123,6 +134,7 @@ if old then
 end
 if remaining == '0' then return 'EMPTY' end
 if redis.call('hexists',delivery,id..':released')==1 or redis.call('hexists',records,id)==1 or redis.call('zscore',pending,id) then return stop() end
+redis.call('hset',mine,id,voucher)
 redis.call('decr', stock)
 redis.call('hset', buyers, user,id)
 redis.call('hset', records,id,user..':'..voucher..':'..now)
