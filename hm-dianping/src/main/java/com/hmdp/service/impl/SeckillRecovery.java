@@ -27,6 +27,7 @@ public class SeckillRecovery {
     private final SeckillOrderTransaction results;
     private final VoucherOrderServiceImpl publisher;
     private final Environment env;
+    private final com.hmdp.observation.SeckillObservation observation;
     @Value("${hmdp.recovery.delay:60000}") private long delay;
     @Value("${hmdp.recovery.batch:50}") private int batch;
     @Value("${hmdp.recovery.limit:3}") private int limit;
@@ -139,9 +140,13 @@ public class SeckillRecovery {
         } else {
             outcome=activity.recover(v,"claim",""+v,parts[0],key,parts[2],""+delay,""+limit,action);
             if (outcome.matches("[0-9]+")) {
+                observation.order("recovery", "retry", v, id, time, -1);
                 publisher.publish(v,user,id,time,outcome);
                 outcome="RETRY_"+outcome;
             }
+        }
+        if ("COMPLETE".equals(outcome) || "TERMINATED".equals(decision)) {
+            observation.order("recovery", "TERMINATED".equals(decision) ? "terminated" : "complete", v, id, time, com.hmdp.observation.SeckillObservation.elapsed(time));
         }
         if (!"WAIT".equals(outcome)) log.info("Recovery voucher={} order={} db={} result={}",v,id,decision,outcome);
         return outcome;
@@ -175,7 +180,18 @@ public class SeckillRecovery {
     }
 
     private String report(long v) {
-        if (!activity.recover(v,"audit",""+v).matches("[0-9]+")) return "UNKNOWN voucher="+v;
+        try { return inventoryReport(v); }
+        catch (DataAccessException unavailable) {
+            log.warn("T13_STOCK voucher={} status=unknown", v);
+            return "UNKNOWN voucher=" + v;
+        }
+    }
+
+    private String inventoryReport(long v) {
+        if (!activity.recover(v,"audit",""+v).matches("[0-9]+")) {
+            log.warn("T13_STOCK voucher={} status=unknown", v);
+            return "UNKNOWN voucher="+v;
+        }
         long stock=db.queryForObject("SELECT stock FROM tb_seckill_voucher WHERE voucher_id=?",Long.class,v);
         long initial=Long.parseLong((String)redis.opsForHash().get("seckill:activity:"+v,"initial"));
         long remaining=Long.parseLong(redis.opsForValue().get("seckill:stock:"+v));
@@ -227,6 +243,8 @@ public class SeckillRecovery {
             }
             if (ids.size()<batch) break;
         }
-        return "voucher="+v+" mysql="+stock+" redis="+remaining+" orders="+orders+" gap="+(stock-remaining)+issues;
+        String report = "voucher="+v+" mysql="+stock+" redis="+remaining+" orders="+orders+" gap="+(stock-remaining)+issues;
+        log.info("T13_STOCK initial={} pending={} outstanding={} {}", initial, pending, outstanding, report);
+        return report;
     }
 }

@@ -2,142 +2,104 @@ package com.hmdp.limiter.aop;
 
 import com.hmdp.limiter.annotation.RateLimiter;
 import com.hmdp.limiter.exception.RateLimitException;
-import lombok.extern.slf4j.Slf4j;
+import com.hmdp.utils.UserHolder;
+import com.hmdp.observation.SeckillObservation;
 import org.aspectj.lang.JoinPoint;
 import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.annotation.Before;
-import org.aspectj.lang.reflect.MethodSignature;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.server.ResponseStatusException;
 
-import javax.annotation.Resource;
 import javax.servlet.http.HttpServletRequest;
-import java.lang.reflect.Method;
-import java.util.Collections;
+import java.util.*;
 
-/**
-     【滑动窗口限流】-2
-     限流切面：拦截所有加了自定义限流注解的接口方法
-        获取到自定义注解上的参数:  限流key前缀、时间窗口大小、时间窗口内允许的请求数、限流提示信息、限流维度
-        执行限流Lua脚本(限流实现算法：滑动窗口限流)
- */
-@Slf4j
 @Aspect
 @Component
 public class RateLimiterAspect {
-
-    @Resource
-    private StringRedisTemplate stringRedisTemplate;
-
-    // 限流Lua脚本
-    private static final DefaultRedisScript<Long> SLIDING_WINDOW_SCRIPT;
-
+    private final StringRedisTemplate redis;
+    private final SeckillObservation observation;
+    private final long shopLimit, shopWindow, codeLimit, codeWindow, userLimit, userWindow, activityLimit, activityWindow;
+    private static final DefaultRedisScript<List> SCRIPT = new DefaultRedisScript<>();
     static {
-        SLIDING_WINDOW_SCRIPT = new DefaultRedisScript<>();
-        SLIDING_WINDOW_SCRIPT.setLocation(new ClassPathResource("limiter.lua"));
-        SLIDING_WINDOW_SCRIPT.setResultType(Long.class);
+        SCRIPT.setLocation(new ClassPathResource("limiter.lua"));
+        SCRIPT.setResultType(List.class);
     }
 
-    // 前置拦截 注解了rateLimiter的方法
-    @Before("@annotation(rateLimiter)")
-    public void doBefore(JoinPoint point, RateLimiter rateLimiter) {
-        log.info("进入切面逻辑!!!");
-
-        // 获取注解上的参数
-        String key = rateLimiter.key();
-        long window = rateLimiter.window();
-        long limit = rateLimiter.limit();
-
-        // 构建完整的限流key
-        String fullKey = buildRateLimitKey(point, rateLimiter, key);
-        // 执行限流脚本
-        Long result = executeSlidingWindowScript(fullKey, window, limit);
-
-        // 如果返回0表示被限流
-        if (result != null && result == 0) {
-            throw new RateLimitException(rateLimiter.message());
-        }
+    public RateLimiterAspect(StringRedisTemplate redis, SeckillObservation observation,
+            @Value("${hmdp.limiter.shop.limit:60}") long shopLimit,
+            @Value("${hmdp.limiter.shop.window-ms:5000}") long shopWindow,
+            @Value("${hmdp.limiter.code.limit:30}") long codeLimit,
+            @Value("${hmdp.limiter.code.window-ms:60000}") long codeWindow,
+            @Value("${hmdp.limiter.user.limit:5}") long userLimit,
+            @Value("${hmdp.limiter.user.window-ms:5000}") long userWindow,
+            @Value("${hmdp.limiter.activity.limit:2000}") long activityLimit,
+            @Value("${hmdp.limiter.activity.window-ms:1000}") long activityWindow) {
+        this.redis = redis;
+        this.observation = observation;
+        this.shopLimit = positive(shopLimit);
+        this.shopWindow = positive(shopWindow);
+        this.codeLimit = positive(codeLimit);
+        this.codeWindow = positive(codeWindow);
+        this.userLimit = positive(userLimit);
+        this.userWindow = positive(userWindow);
+        this.activityLimit = positive(activityLimit);
+        this.activityWindow = positive(activityWindow);
     }
 
-    /**
-     * 执行滑动窗口限流脚本
-     *
-     * @param key    限流key
-     * @param window 时间窗口（秒）
-     * @param limit  限制请求数量
-     * @return 当前窗口内请求数量计数（如果被限流返回0）
-     */
-    public Long executeSlidingWindowScript(String key, Long window, Long limit) {
-        long now = System.currentTimeMillis();
-        log.info("key:{}, window:{}, limit:{}", key, window, limit);
-        return stringRedisTemplate.execute(
-                SLIDING_WINDOW_SCRIPT,
-                Collections.singletonList(key),
-                window.toString(), limit.toString(), Long.toString(now)
-        );
+    private long positive(long value) {
+        if (value <= 0 || value > Integer.MAX_VALUE) throw new IllegalArgumentException("Invalid limiter configuration");
+        return value;
     }
 
-    /**
-     * 构建限流key
-     */
-    private String buildRateLimitKey(JoinPoint point, RateLimiter rateLimiter, String baseKey) {
-        StringBuilder keyBuilder = new StringBuilder(baseKey);
-
-        MethodSignature signature = (MethodSignature) point.getSignature();
-        Method method = signature.getMethod();
-
-        // key默认 添加类名和方法名
-        keyBuilder.append(method.getDeclaringClass().getName())
-                .append(":")
-                .append(method.getName());
-
-        // 根据限流类型添加额外维度（为什么要这样构建？可以先看lua脚本的写法，限流的本质是利用了Redis的ZSet数据类型的一个key，因此key的构建决定了限流的维度）
-        switch (rateLimiter.type()) {
-            case IP:
-                // 如果是按IP限流，那么在key的拼接上需要加上 ip 信息
-                keyBuilder.append(":ip:").append(getClientIp());
-                break;
-            case USER:
-                // 如果是按用户限流，那么在key的拼接上需要加上 用户 信息
-                keyBuilder.append(":user:").append(getCurrentUserId());
-                break;
-            case METHOD:
-            default:
-                // 方法级限流使用默认key（默认key已带上类名和方法名  ）
-                break;
+    @Before("@annotation(rule)")
+    public void check(JoinPoint point, RateLimiter rule) {
+        String entry = rule.value();
+        List<String> keys = new ArrayList<>();
+        List<String> args = new ArrayList<>(Arrays.asList(UUID.randomUUID().toString(), ""));
+        if ("seckill".equals(entry)) {
+            if (UserHolder.getUser() == null) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
+            long activity = (Long) point.getArgs()[0];
+            quota(keys, args, "user:" + UserHolder.getUser().getId() + ":" + activity, userWindow, userLimit);
+            quota(keys, args, "activity:" + activity, activityWindow, activityLimit);
+        } else {
+            HttpServletRequest request = ((ServletRequestAttributes) RequestContextHolder.currentRequestAttributes()).getRequest();
+            String source = request.getRemoteAddr();
+            if ("shop".equals(entry)) quota(keys, args, "shop:" + source, shopWindow, shopLimit);
+            else if ("code".equals(entry)) quota(keys, args, "code:" + source, codeWindow, codeLimit);
+            else throw new IllegalArgumentException("Unknown rate limit rule");
         }
-
-        return keyBuilder.toString();
+        List result;
+        int rejected;
+        long wait;
+        try {
+            result = redis.execute(SCRIPT, keys, args.toArray(new String[0]));
+            if (result == null || result.size() != 2) throw new IllegalStateException("Missing limiter result");
+            rejected = ((Number) result.get(0)).intValue();
+            wait = ((Number) result.get(1)).longValue();
+            if (rejected < 0 || rejected > keys.size() || (rejected == 0 ? wait != 0 : wait <= 0))
+                throw new IllegalStateException("Invalid limiter result");
+        } catch (RuntimeException failure) {
+            observation.count(entry, "unavailable");
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "服务暂不可用，请稍后再试");
+        }
+        if (rejected != 0) {
+            observation.count(entry, "limited");
+            observation.count(entry, "limited_" + ("seckill".equals(entry) ? (rejected == 1 ? "user" : "activity") : "source"));
+            throw new RateLimitException(rule.message(), (wait + 999) / 1000);
+        }
+        observation.count(entry, "allow");
     }
 
-    /**
-     * 获取客户端IP
-     */
-    private String getClientIp() {
-        HttpServletRequest request = ((ServletRequestAttributes) RequestContextHolder.getRequestAttributes()).getRequest();
-        String ip = request.getHeader("X-Forwarded-For");
-        if (ip == null || ip.length() == 0 || "unknown".equalsIgnoreCase(ip)) {
-            ip = request.getHeader("Proxy-Client-IP");
-        }
-        if (ip == null || ip.length() == 0 || "unknown".equalsIgnoreCase(ip)) {
-            ip = request.getHeader("WL-Proxy-Client-IP");
-        }
-        if (ip == null || ip.length() == 0 || "unknown".equalsIgnoreCase(ip)) {
-            ip = request.getRemoteAddr();
-        }
-        return ip;
-    }
-
-    /**
-     * 获取当前用户ID（需要根据实际系统实现）
-     */
-    private String getCurrentUserId() {
-        // 这里需要根据你的认证系统实现
-        // 例如从SecurityContext等等上下文中获取认证用户
-        return "anonymous"; // 默认返回匿名用户
+    private void quota(List<String> keys, List<String> args, String key, long window, long limit) {
+        keys.add("rate_limit:v2:" + key);
+        args.add(Long.toString(window));
+        args.add(Long.toString(limit));
     }
 }

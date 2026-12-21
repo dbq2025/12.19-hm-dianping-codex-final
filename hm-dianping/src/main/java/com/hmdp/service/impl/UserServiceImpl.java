@@ -67,6 +67,9 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
         return Result.ok();
     }
 
+    @Resource
+    private com.hmdp.observation.SeckillObservation observation;
+
     @Override
     public Result sendCode(String phone, HttpSession session) {
         // 1.校验手机号
@@ -78,6 +81,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
         Long issued = stringRedisTemplate.execute(ISSUE, Arrays.asList(LOGIN_CODE_KEY + phone, LOGIN_COOLDOWN_KEY + phone),
                 RandomUtil.randomNumbers(6), String.valueOf(LOGIN_CODE_TTL * 60));
         if (!Long.valueOf(1).equals(issued)) {
+            if (observation != null) observation.count("code", "target_limited");
             throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "请稍后再发验证码");
         }
         return Result.ok();

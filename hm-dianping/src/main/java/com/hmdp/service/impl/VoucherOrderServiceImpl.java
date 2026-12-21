@@ -38,8 +38,11 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     @Resource
     private ObjectMapper mapper;
+    @Resource
+    private com.hmdp.observation.SeckillObservation observation;
 
     private void delivery(long voucher, long user, long order, long time, String generation, Throwable error) {
+        observation.order("delivery", error == null ? "sent" : "failed", voucher, order, time, -1);
         String state = error == null ? "SENT" : "FAILED:" + error.getClass().getSimpleName();
         try {
             if ("MISMATCH".equals(activity.recover(voucher,"delivery",""+voucher,""+user,""+order,""+time,state,generation)))
@@ -51,16 +54,27 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     @Override
     public Result seckillVoucher(Long voucherId) {
+        long started = System.nanoTime();
         Long userId = UserHolder.getUser().getId();
-        long orderId = redisIdWorker.nextId("order");
-        String result = activity.reserve(voucherId, userId, orderId);
-        if (result != null && result.startsWith("OLD:")) return Result.ok(result.substring(4));
-        if ("EMPTY".equals(result)) return Result.fail("库存不足");
-        if ("EARLY".equals(result)) return Result.fail("活动未开始");
-        if ("ENDED".equals(result)) return Result.fail("活动已结束");
-        if (result == null || !result.startsWith("NEW:")) return Result.fail("秒杀库存暂不可用");
+        long orderId;
+        String result;
+        try {
+            orderId = redisIdWorker.nextId("order");
+            result = activity.reserve(voucherId, userId, orderId);
+        }
+        catch (RuntimeException failure) { observation.count("reserve", "unavailable"); throw failure; }
+        if (result != null && result.startsWith("OLD:")) {
+            observation.order("reserve", "old", voucherId, Long.parseLong(result.substring(4)), 0, (System.nanoTime()-started)/1000000);
+            return Result.ok(result.substring(4));
+        }
+        if ("EMPTY".equals(result)) { observation.count("reserve", "empty"); return Result.fail("库存不足"); }
+        if ("EARLY".equals(result)) { observation.count("reserve", "early"); return Result.fail("活动未开始"); }
+        if ("ENDED".equals(result)) { observation.count("reserve", "ended"); return Result.fail("活动已结束"); }
+        if (result == null || !result.startsWith("NEW:")) { observation.count("reserve", "unavailable"); return Result.fail("秒杀库存暂不可用"); }
         long time = Long.parseLong(result.substring(4));
+        observation.order("reserve", "new", voucherId, orderId, time, (System.nanoTime()-started)/1000000);
         publish(voucherId,userId,orderId,time,"0");
+        observation.order("request", "accepted", voucherId, orderId, time, (System.nanoTime()-started)/1000000);
         return Result.ok(Long.toString(orderId));
     }
 

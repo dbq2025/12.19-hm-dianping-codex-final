@@ -142,9 +142,14 @@ public final class HmdpRegressionTest {
         ConfigurableApplicationContext context = application.run(
                 "--server.address=127.0.0.1",
                 "--hmdp.demo.enabled=true", "--hmdp.upload.root=" + runDirectory + "/imgs",
-                "--server.port=" + (args.length == 0 ? "18081" : "cache12".equals(args[0]) ? "18082" : "0"),
+                "--server.port=" + (args.length == 0 ? "18081" : ("cache12".equals(args[0]) || "limit13".equals(args[0])) ? "18082" : "0"),
                 "--hmdp.cache.voucher-list.mode=" + (args.length > 0 && "cache12".equals(args[0]) ? "caffeine" : "mysql"),
                 "--hmdp.seckill.consume=false",
+                "--hmdp.limiter.shop.limit=5", "--hmdp.limiter.code.limit=" + (args.length>0 && "limit13".equals(args[0]) ? "3" : "10000"),
+                "--hmdp.limiter.user.limit=" + (args.length>0 && "limit13".equals(args[0]) ? "5" : "10000"),
+                "--hmdp.limiter.activity.limit=" + (args.length>0 && "limit13".equals(args[0]) ? "8" : "2000"),
+                "--hmdp.limiter.activity.window-ms=" + (args.length>0 && "limit13".equals(args[0]) ? "5000" : "1000"),
+                "--hmdp.observation.interval-ms=" + (args.length>0 && "limit13".equals(args[0]) ? "1000" : "10000"),
                 "--hmdp.recovery.enabled=false","--hmdp.payment.jobs="+("serve".equals(mode) || args.length>0 && "scan09".equals(args[0])),
                 "--hmdp.recovery.delay=300","--hmdp.recovery.interval=150","--hmdp.recovery.batch=2",
                 "--spring.datasource.url=jdbc:mysql://127.0.0.1:13307/hmdp?serverTimezone=UTC&useSSL=false&allowPublicKeyRetrieval=true",
@@ -162,6 +167,7 @@ public final class HmdpRegressionTest {
                 context.getBean(org.apache.ibatis.session.SqlSessionFactory.class).getConfiguration()
                         .addInterceptor(new CacheSqlCounter(context.getBean(StringRedisTemplate.class)));
             }
+            if (args.length > 0 && "limit13".equals(args[0])) { Thread.sleep(90000); return; }
             if (args.length > 0 && "cache12".equals(args[0])) {
                 CacheSqlCounter.enabled=true;
                 Path command=Paths.get(runDirectory,"cache12-fault");
@@ -266,6 +272,8 @@ public final class HmdpRegressionTest {
         verify("shop categories, search, cache hit and update invalidation", this::shopCache);
         verify("nearby shops and pagination", this::nearbyShops);
         verify("category sliding window limit and recovery", this::rateLimit);
+        verify("T13 same millisecond and atomic quotas", this::limit13);
+        verify("T13 source isolation and missing script result", this::sources13);
         verify("hot blogs, text publication, detail and likes", this::blogs);
         verify("follow, common follows and unfollow", this::follows);
         verify("T11 comments, likes and concurrency", this::community);
@@ -298,6 +306,7 @@ public final class HmdpRegressionTest {
         if (failed != 0) throw new AssertionError("No listener");
         verify("seckill reservations match MySQL orders and stock", this::seckillPersistence);
         // The V1 probe above reads Kafka from offset zero. Only publish other orders afterwards.
+        verify("T13 real HTTP quotas and observation", this::http13);
         verify("T08 orders", this::orders08);
         verify("T09 payment and close",this::race09);
         verify("T09 deadline and mock notifications",this::time09);
@@ -618,9 +627,196 @@ public final class HmdpRegressionTest {
         for (int request = 0; request < 5; request++) {
             assertTrue(get(SHOP_CATEGORY, null).isArray());
         }
-        expectFailure(request(HttpMethod.GET, SHOP_CATEGORY, null, null), "查询次数过多");
+        ResponseEntity<JsonNode> rejected = request(HttpMethod.GET, SHOP_CATEGORY, null, null);
+        assertEquals(429, rejected.getStatusCodeValue());
+        assertTrue(rejected.getBody().path("errorMsg").asText().contains("查询次数过多"));
+        assertNotNull(rejected.getHeaders().getFirst("Retry-After"));
         Thread.sleep(5100);
         assertTrue(get(SHOP_CATEGORY, null).isArray());
+    }
+
+    private void limit13() throws Exception {
+        org.springframework.data.redis.core.script.DefaultRedisScript<List> script =
+                new org.springframework.data.redis.core.script.DefaultRedisScript<>();
+        script.setLocation(new org.springframework.core.io.ClassPathResource("limiter.lua"));
+        script.setResultType(List.class);
+        String key = "rate_limit:test13:one";
+        org.springframework.data.redis.core.script.DefaultRedisScript<Long> old = new org.springframework.data.redis.core.script.DefaultRedisScript<>(
+                "local now=10000; math.randomseed(now); local random=math.random(1000000); redis.call('ZADD',KEYS[1],now,now..'-'..random); return redis.call('ZCARD',KEYS[1])", Long.class);
+        redis.delete(key);
+        for (int i=0;i<6;i++) assertEquals(1L,redis.execute(old,Collections.singletonList(key)));
+        redis.delete(key);
+        for (int i=0; i<6; i++) {
+            List result = redis.execute(script, Collections.singletonList(key), "member-"+i, "10000", "5000", "5");
+            assertEquals(i<5 ? 0L : 1L, result.get(0));
+        }
+        assertEquals(5L, redis.opsForZSet().size(key));
+        long ttl = redis.getExpire(key,TimeUnit.MILLISECONDS);
+        assertEquals(1L,redis.execute(script, Collections.singletonList(key), "rejected", "10001", "5000","5").get(0));
+        assertTrue(redis.getExpire(key,TimeUnit.MILLISECONDS)<=ttl);
+        assertEquals(1L, redis.execute(script, Collections.singletonList(key), "boundary-before", "14999", "5000","5").get(0));
+        assertEquals(0L, redis.execute(script, Collections.singletonList(key), "boundary-at", "15000", "5000","5").get(0));
+        assertEquals(1L, redis.opsForZSet().size(key));
+        String second = "rate_limit:test13:two";
+        redis.delete(second);
+        List<String> keys = Arrays.asList(key, second);
+        assertEquals(1L, redis.execute(script, keys, "atomic", "15000", "5000","1","5000","5").get(0));
+        assertEquals(0L, redis.opsForZSet().size(second));
+        redis.delete(keys);
+        ExecutorService workers = Executors.newFixedThreadPool(10);
+        try {
+            List<Callable<Long>> calls = new ArrayList<>();
+            for(int i=0;i<16;i++) {
+                final int index=i;
+                calls.add(() -> ((Number)redis.execute(script, Collections.singletonList(key), "parallel-"+index,"20000","5000","5").get(0)).longValue());
+            }
+            int allowed=0;
+            for(Future<Long> future:workers.invokeAll(calls, 15, TimeUnit.SECONDS)) if(future.get()==0L) allowed++;
+            assertEquals(5,allowed);
+            assertEquals(5L,redis.opsForZSet().size(key));
+        } finally { workers.shutdownNow(); redis.delete(key); }
+        System.out.println("T13 legacy fixed member size=1/6; fixed millisecond 5/6, TTL, boundary and atomic dual-quota verified");
+    }
+
+    private void sources13() throws Exception {
+        com.hmdp.observation.SeckillObservation observed = new com.hmdp.observation.SeckillObservation();
+        com.hmdp.limiter.aop.RateLimiterAspect limiter = new com.hmdp.limiter.aop.RateLimiterAspect(
+                redis, observed, 5, 5000, 1, 2000, 5, 5000, 2000, 1000);
+        com.hmdp.limiter.annotation.RateLimiter rule = com.hmdp.controller.UserController.class
+                .getMethod("sendCode", String.class, javax.servlet.http.HttpSession.class)
+                .getAnnotation(com.hmdp.limiter.annotation.RateLimiter.class);
+        org.springframework.mock.web.MockHttpServletRequest request = new org.springframework.mock.web.MockHttpServletRequest();
+        request.setRemoteAddr("192.0.2.10");
+        request.addHeader("X-Forwarded-For", "198.51.100.7");
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                new org.springframework.web.context.request.ServletRequestAttributes(request));
+        try {
+            limiter.check(null, rule);
+            String samePhone=phone(957);
+            com.hmdp.service.IUserService users=context.getBean(com.hmdp.service.IUserService.class);
+            assertTrue(users.sendCode(samePhone,null).getSuccess());
+            String originalCode=redis.opsForValue().get(LOGIN_CODE_KEY+samePhone);
+            assertThrows(com.hmdp.limiter.exception.RateLimitException.class, () -> limiter.check(null,rule));
+            request.setRemoteAddr("192.0.2.11");
+            limiter.check(null,rule);
+            org.springframework.web.server.ResponseStatusException cooldown = assertThrows(
+                    org.springframework.web.server.ResponseStatusException.class, () -> users.sendCode(samePhone,null));
+            assertEquals(429,cooldown.getStatus().value());
+            assertEquals(originalCode,redis.opsForValue().get(LOGIN_CODE_KEY+samePhone));
+            request.setRemoteAddr("192.0.2.10");
+            await(() -> !Boolean.TRUE.equals(redis.hasKey("rate_limit:v2:code:192.0.2.10")), 3);
+            limiter.check(null,rule);
+            StringRedisTemplate missing = org.mockito.Mockito.mock(StringRedisTemplate.class);
+            com.hmdp.limiter.aop.RateLimiterAspect noResult = new com.hmdp.limiter.aop.RateLimiterAspect(
+                    missing, observed, 5,5000,1,500,5,5000,2000,1000);
+            org.springframework.web.server.ResponseStatusException exception =
+                    assertThrows(org.springframework.web.server.ResponseStatusException.class, () -> noResult.check(null,rule));
+            assertEquals(503,exception.getStatus().value());
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
+        assertEquals(3L, observed.snapshot().get("code.allow"));
+        assertEquals(1L, observed.snapshot().get("code.limited"));
+        assertEquals(1L, observed.snapshot().get("code.unavailable"));
+        assertThrows(IllegalArgumentException.class, () -> new com.hmdp.limiter.aop.RateLimiterAspect(redis,observed,0,5000,1,2000,5,5000,2000,1000));
+    }
+
+    private ResponseEntity<JsonNode> second13(HttpMethod method, String path, Account account, String forwarded) {
+        HttpHeaders headers = new HttpHeaders();
+        if (account != null) headers.set("authorization", account.token);
+        if (forwarded != null) headers.set("X-Forwarded-For", forwarded);
+        return http.exchange("http://127.0.0.1:18082" + path, method, new HttpEntity<>(headers), JsonNode.class);
+    }
+
+    private void http13() throws Exception {
+        Account a = login(170), b = login(171);
+        long voucher = addVoucher("T13 quota");
+        long other = addVoucher("T13 other quota");
+        Process child = new ProcessBuilder(Paths.get(System.getProperty("java.home"),"bin","java.exe").toString(),
+                "-Dfile.encoding=UTF-8","-cp",System.getProperty("java.class.path"),HmdpRegressionTest.class.getName(),
+                "limit13").redirectErrorStream(true).redirectOutput(Paths.get(System.getenv("HMDP_REGRESSION_RUN_DIR"),
+                "limit13.log").toFile()).start();
+        try {
+            await(() -> {
+                try { return second13(HttpMethod.GET, "/shop-type/list", null, null).getStatusCodeValue()==200; }
+                catch (RuntimeException unavailable) { return false; }
+            }, 60);
+            String path = "/voucher-order/seckill/" + voucher;
+            redis.delete("rate_limit:v2:shop:127.0.0.1");
+            for(int i=0;i<5;i++) {
+                ResponseEntity<JsonNode> response=i%2==0 ? request(HttpMethod.GET,SHOP_CATEGORY,null,null) : second13(HttpMethod.GET,SHOP_CATEGORY,null,"198.51.100.1");
+                assertTrue(success(response).isArray());
+            }
+            assertEquals(429,second13(HttpMethod.GET,SHOP_CATEGORY,null,"198.51.100.2").getStatusCodeValue());
+            redis.delete("rate_limit:v2:shop:127.0.0.1");
+            redis.opsForValue().set("rate_limit:v2:shop:127.0.0.1","wrong-type");
+            assertEquals(503,second13(HttpMethod.GET,SHOP_CATEGORY,null,null).getStatusCodeValue());
+            redis.delete("rate_limit:v2:shop:127.0.0.1");
+            assertEquals(401, second13(HttpMethod.POST, path, null, null).getStatusCodeValue());
+            long order = success(second13(HttpMethod.POST,path,a,null)).asLong();
+            for(int i=0;i<4;i++) assertEquals(order,success(second13(HttpMethod.POST,path,a,null)).asLong());
+            assertEquals(429,second13(HttpMethod.POST,path,a,null).getStatusCodeValue());
+            long second = success(second13(HttpMethod.POST,path,b,null)).asLong();
+            assertNotEquals(order,second);
+            assertEquals(second,success(second13(HttpMethod.POST,path,b,null)).asLong());
+            assertEquals(second,success(second13(HttpMethod.POST,path,b,null)).asLong());
+            assertEquals(429,second13(HttpMethod.POST,path,b,null).getStatusCodeValue());
+            long otherOrder = success(second13(HttpMethod.POST,"/voucher-order/seckill/"+other,a,null)).asLong();
+            await(() -> num("SELECT COUNT(*) FROM tb_voucher_order WHERE voucher_id=?",voucher)==2,20);
+            assertEquals("3",redis.opsForValue().get(SECKILL_STOCK_KEY+voucher));
+            assertEquals(3,num("SELECT stock FROM tb_seckill_voucher WHERE voucher_id=?",voucher));
+            await(() -> num("SELECT COUNT(*) FROM tb_voucher_order WHERE voucher_id=?",other)==1,20);
+            for(long accepted : Arrays.asList(order,second,otherOrder)) {
+                assertEquals(1,num("SELECT COUNT(*) FROM tb_seckill_order_result WHERE order_id=? AND result='CREATED'",accepted));
+                assertEquals(1,num("SELECT COUNT(*) FROM tb_voucher_order WHERE id=?",accepted));
+            }
+            await(() -> activity.inspect(voucher).get("stockGap").equals(0L) && activity.inspect(other).get("stockGap").equals(0L)
+                    && Long.valueOf(1).equals(redis.opsForZSet().size("seckill:pending:"+voucher))
+                    && Long.valueOf(1).equals(redis.opsForZSet().size("seckill:pending:"+other)), 10);
+            String quotaStock=context.getBean(SeckillRecovery.class).command(""+voucher);
+            String otherStock=context.getBean(SeckillRecovery.class).command(""+other);
+            assertEquals("voucher="+voucher+" mysql=3 redis=3 orders=2 gap=0",quotaStock);
+            assertEquals("voucher="+other+" mysql=4 redis=4 orders=1 gap=0",otherStock);
+            ObjectNode evidence=json.createObjectNode();
+            evidence.putArray("acceptedOrders").add(Long.toString(order)).add(Long.toString(second)).add(Long.toString(otherOrder));
+            evidence.put("createdOrders",3);
+            evidence.put("quotaStock",quotaStock);
+            evidence.put("otherStock",otherStock);
+            Files.write(Paths.get(System.getenv("HMDP_REGRESSION_RUN_DIR"),"t13-order-evidence.json"),
+                    json.writerWithDefaultPrettyPrinter().writeValueAsBytes(evidence));
+            redis.delete("rate_limit:v2:code:127.0.0.1");
+            for(int i=0;i<3;i++) {
+                String phone = phone(950+i);
+                success(second13(HttpMethod.POST,"/user/code?phone="+phone,null,"198.51.100."+i));
+            }
+            String denied = phone(953);
+            assertEquals(429,second13(HttpMethod.POST,"/user/code?phone="+denied,null,"203.0.113.9").getStatusCodeValue());
+            assertFalse(Boolean.TRUE.equals(redis.hasKey(LOGIN_CODE_KEY+denied)));
+            String originalCode=redis.opsForValue().get(LOGIN_CODE_KEY+phone(950));
+            redis.delete("rate_limit:v2:code:127.0.0.1");
+            assertEquals(429,second13(HttpMethod.POST,"/user/code?phone="+phone(950),null,"192.0.2.8").getStatusCodeValue());
+            assertEquals(originalCode,redis.opsForValue().get(LOGIN_CODE_KEY+phone(950)));
+            com.hmdp.observation.SeckillObservation observed = context.getBean(com.hmdp.observation.SeckillObservation.class);
+            assertTrue(observed.snapshot().getOrDefault("consume.created",0L)>=2);
+            observed.report();
+            Path log = Paths.get(System.getenv("HMDP_REGRESSION_RUN_DIR"),"limit13.log");
+            await(() -> {
+                try {
+                    List<String> lines = Files.readAllLines(log, java.nio.charset.StandardCharsets.UTF_8);
+                    return lines.stream().anyMatch(line -> line.contains("T13_COUNTS") && line.contains("code.target_limited=1")
+                            && line.contains("seckill.limited=2"));
+                } catch (java.io.IOException unavailable) { return false; }
+            }, 10);
+            try (java.util.stream.Stream<String> lines = Files.lines(log, java.nio.charset.StandardCharsets.UTF_8)) {
+                assertTrue(lines.filter(line -> line.contains("T13_")).noneMatch(line ->
+                        line.contains(a.token) || line.contains(b.token) || line.contains(phone(950))
+                        || java.util.regex.Pattern.compile("\b"+originalCode+"\b").matcher(line).find()),
+                        "T13 logs contain sensitive test data");
+            }
+        } finally {
+            child.destroyForcibly();
+            assertTrue(child.waitFor(10,TimeUnit.SECONDS));
+        }
     }
 
     private void blogs() {
@@ -2031,6 +2227,9 @@ public final class HmdpRegressionTest {
             assertThrows(org.springframework.dao.DataAccessException.class,()->activity.close(active));
             assertEquals(1,database.queryForObject("SELECT status FROM tb_voucher WHERE id=?",Integer.class,active).intValue());
             assertOutageResponse("orders-redis",5000,()->request(HttpMethod.GET,"/voucher-order/mine",owner,null));
+            assertEquals(503,request(HttpMethod.GET,SHOP_CATEGORY,null,null).getStatusCodeValue());
+            assertEquals(503,request(HttpMethod.POST,"/user/code?phone="+phone(954),null,null).getStatusCodeValue());
+            assertEquals(503,reserve(active,owner).getStatusCodeValue());
         });
         jobs09().sync();
         assertEquals("5",redis.opsForValue().get(SECKILL_STOCK_KEY+restored));

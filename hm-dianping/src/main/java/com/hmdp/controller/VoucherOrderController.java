@@ -91,6 +91,7 @@ public class VoucherOrderController {
         return Result.fail("暂时无法确认订单状态，请稍后到我的订单查看");
     }
 
+    @com.hmdp.limiter.annotation.RateLimiter(value = "seckill", message = "抢券请求过多，请稍后再试或到我的订单确认")
     @PostMapping("seckill/{id}")
     public Result seckillVoucher(@PathVariable("id") Long voucherId) {
         return voucherOrderService.seckillVoucher(voucherId);

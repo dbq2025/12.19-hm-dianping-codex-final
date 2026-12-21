@@ -32,7 +32,14 @@ public class RefreshTokenInterceptor implements HandlerInterceptor {
         }
         // 2.基于TOKEN获取redis中的用户
         String key  = LOGIN_USER_KEY + token;
-        Map<Object, Object> userMap = stringRedisTemplate.opsForHash().entries(key);
+        Map<Object, Object> userMap;
+        try { userMap = stringRedisTemplate.opsForHash().entries(key); }
+        catch (org.springframework.dao.DataAccessException unavailable) {
+            String path = request.getServletPath();
+            if (path.startsWith("/voucher-order/seckill/") || "/shop/of/type".equals(path) || "/user/code".equals(path))
+                throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, "服务暂不可用，请稍后再试");
+            throw unavailable;
+        }
         // 3.判断用户是否存在
         if (userMap.isEmpty()) {
             return true;

@@ -22,6 +22,7 @@ public class SeckillVoucherConsumer {
     private final SeckillOrderTransaction results;
     private final SeckillActivity activity;
     private final ObjectMapper mapper;
+    private final com.hmdp.observation.SeckillObservation observation;
 
     private long id(JsonNode value) {
         if (!value.isTextual() || !value.asText().matches("[1-9][0-9]{0,18}"))
@@ -61,12 +62,17 @@ public class SeckillVoucherConsumer {
     @KafkaListener(id=ID, idIsGroup=false, topics=TOPIC, containerFactory="orderFactory",
             autoStartup="${hmdp.seckill.consume:false}")
     public void processMessage(ConsumerRecord<String,String> record) {
+        try { process(record); } catch (RuntimeException failure) { observation.count("consume", "failed"); throw failure; }
+    }
+
+    private void process(ConsumerRecord<String,String> record) {
         JsonNode json = validate(record.key(),record.value());
         VoucherOrder entity = verifiedOrder(record.key(),json);
         IVoucherOrderService.Creation result;
         try {
             result = orders.createVoucherOrder(entity);
         } catch (IVoucherOrderService.OrderRejected rejected) {
+            observation.order("consume_attempt", "rejected", entity.getVoucherId(), entity.getId(), json.get("acceptedAt").asLong(), -1);
             if (rejected.reason != IVoucherOrderService.Rejection.TERMINATED) {
                 activity.update("review",entity.getVoucherId(),entity.getUserId(),entity.getId(),
                         json.get("acceptedAt").asLong(),rejected.reason.name());
@@ -75,6 +81,8 @@ public class SeckillVoucherConsumer {
         }
         log.info("Seckill {} order={} partition={} offset={}",result,entity.getId(),record.partition(),record.offset());
         long time = json.get("acceptedAt").asLong();
+        observation.order("consume", result.name().toLowerCase(java.util.Locale.ROOT), entity.getVoucherId(), entity.getId(), time,
+                result == IVoucherOrderService.Creation.CREATED ? com.hmdp.observation.SeckillObservation.elapsed(time) : -1);
         if (!activity.update("complete",entity.getVoucherId(),entity.getUserId(),entity.getId(),time,""))
             throw new IllegalStateException("reservation completion failed");
     }

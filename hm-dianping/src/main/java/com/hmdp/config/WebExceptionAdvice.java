@@ -29,14 +29,19 @@ public class WebExceptionAdvice {
         return ResponseEntity.status(413).body(Result.fail("图片不能超过 2 MiB"));
     }
 
-    @ExceptionHandler({RateLimitException.class, IllegalArgumentException.class})
+    @ExceptionHandler(RateLimitException.class)
+    public ResponseEntity<Result> limited(RateLimitException e) {
+        return ResponseEntity.status(429).header("Retry-After", Long.toString(e.getRetrySeconds())).body(Result.fail(e.getMessage()));
+    }
+
+    @ExceptionHandler(IllegalArgumentException.class)
     public Result invalid(RuntimeException e) {
         return Result.fail(e.getMessage());
     }
 
     @ExceptionHandler(RuntimeException.class)
     public Result handleRuntimeException(RuntimeException e) {
-        log.error(e.toString(), e);
+        log.error("Request failed type={}", e.getClass().getSimpleName());
         return Result.fail("服务器异常");
     }
 }

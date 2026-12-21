@@ -23,6 +23,12 @@ $project = '替换为脚本输出的 Regression project'
 docker exec "${project}-redis-1" redis-cli GET login:code:13890000990
 ```
 
+## T13 验证入口
+
+全量命令仍为 pwsh -NoProfile -File ./regression/Test-Hmdp.ps1 -Browser。固定时间脚本、双配额和第二 JVM HTTP 验证共享独立 Redis；主 JVM 为历史测试提高验证码与单用户额度，第二 JVM 专项采用较低阈值，商铺分类专项为 5 次/5 秒。
+
+运行结束后执行 pwsh -NoProfile -File ./regression/Summarize-T13.ps1 -RunDirectory <本轮目录>，输出按实例计数、唯一订单事件、库存差异及耗时分位数。摘要来自日志，最终业务数量按 Redis/MySQL 对账确认。实例突然退出时可能丢失计数快照，禁止当作完整持久账本。
+
 ## T12 验证入口
 
 全量回归包含两 JVM 的商铺和券列表热点请求、陈旧窗口、写入进程终止后的补偿、事务回滚及连续失败恢复。第二 JVM 使用隔离端口 18082。查看 regression.log、cache12-crash.log 和 cache12.log。

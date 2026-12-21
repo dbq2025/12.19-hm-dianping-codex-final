@@ -109,6 +109,11 @@ http {
     & (Join-Path $JavaHome 'bin/java.exe') '-Dfile.encoding=UTF-8' -cp $classpath com.hmdp.HmdpRegressionTest 2>&1 |
         Tee-Object -FilePath (Join-Path $runDirectory 'regression.log')
     $exitCode = $LASTEXITCODE
+    if (!$Serve -and !$CacheOnly -and (Test-Path -LiteralPath (Join-Path $runDirectory 'regression.log'))) {
+        & (Join-Path $PSScriptRoot 'Summarize-T13.ps1') -RunDirectory $runDirectory |
+            Set-Content -LiteralPath (Join-Path $runDirectory 't13-summary.json') -Encoding utf8
+        Write-Output "T13 observation summary: $(Join-Path $runDirectory 't13-summary.json')"
+    }
 } finally {
     if ($nginxStarted) { & $nginx -p $nginxPrefix -c nginx.conf -s quit }
     if ($composeStarted) {
