@@ -2,6 +2,8 @@ param(
     [switch]$Serve,
     [switch]$Browser,
     [switch]$CacheOnly,
+    [switch]$Benchmark,
+    [switch]$Demo,
     [string]$JavaHome = 'E:\develop\jdk8\jdk8u502-b07',
     [string]$MavenWork
 )
@@ -32,9 +34,12 @@ $envFile = Join-Path $runDirectory 'test.env'
 $compose = @('compose', '-p', $project, '--env-file', $envFile,
     '-f', (Join-Path $workspace 'compose.yaml'), '-f', (Join-Path $PSScriptRoot 'compose.yaml'))
 
-if (($Browser -and $Serve) -or ($CacheOnly -and ($Browser -or $Serve))) { throw 'Choose Serve, Browser, or CacheOnly' }
+if (@($Browser, $Serve, $CacheOnly, $Benchmark).Where({ $_ }).Count -gt 1) { throw 'Choose Serve, Browser, CacheOnly, or Benchmark' }
+if ($Demo -and !$Serve) { throw 'Demo requires Serve' }
 $testEnvironment = @{
     HMDP_BROWSER_TEST = $(if ($Browser) { '1' } else { '0' })
+    HMDP_BENCHMARK = $(if ($Benchmark) { '1' } else { '0' })
+    HMDP_REGRESSION_DEMO = $(if ($Demo) { '1' } else { '0' })
     HMDP_CACHE_ONLY = $(if ($CacheOnly) { '1' } else { '0' })
     JAVA_HOME = $JavaHome
     Path = "$(Join-Path $JavaHome 'bin');$env:Path"
@@ -113,6 +118,11 @@ http {
         & (Join-Path $PSScriptRoot 'Summarize-T13.ps1') -RunDirectory $runDirectory |
             Set-Content -LiteralPath (Join-Path $runDirectory 't13-summary.json') -Encoding utf8
         Write-Output "T13 observation summary: $(Join-Path $runDirectory 't13-summary.json')"
+    }
+    if ($Benchmark -and $exitCode -eq 0) {
+        & (Join-Path $PSScriptRoot 'Summarize-T14.ps1') -RunDirectory $runDirectory |
+            Set-Content -LiteralPath (Join-Path $runDirectory 't14-summary.json') -Encoding utf8
+        Write-Output "T14 benchmark summary: $(Join-Path $runDirectory 't14-summary.json')"
     }
 } finally {
     if ($nginxStarted) { & $nginx -p $nginxPrefix -c nginx.conf -s quit }

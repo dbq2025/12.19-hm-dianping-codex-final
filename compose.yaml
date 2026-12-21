@@ -13,6 +13,10 @@ services:
     volumes:
       - mysql-data:/var/lib/mysql
       - ./hm-dianping/src/main/resources/db/hmdp.sql:/docker-entrypoint-initdb.d/01-hmdp.sql:ro
+      - ./hm-dianping/src/main/resources/db/t02-bootstrap.sql:/docker-entrypoint-initdb.d/02-t02.sql:ro
+      - ./hm-dianping/src/main/resources/db/t02-precheck.sql:/opt/hmdp-bootstrap/t02-precheck.sql:ro
+      - ./hm-dianping/src/main/resources/db/t02-migrate.sql:/opt/hmdp-bootstrap/t02-migrate.sql:ro
+      - ./hm-dianping/src/main/resources/db/t03-migrate.sql:/docker-entrypoint-initdb.d/03-t03.sql:ro
       - ./hm-dianping/src/main/resources/db/t07-migrate.sql:/docker-entrypoint-initdb.d/07-t07.sql:ro
       - ./hm-dianping/src/main/resources/db/t08-migrate.sql:/docker-entrypoint-initdb.d/08-t08.sql:ro
       - ./hm-dianping/src/main/resources/db/t09-migrate.sql:/docker-entrypoint-initdb.d/09-t09.sql:ro

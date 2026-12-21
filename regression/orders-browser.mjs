@@ -339,7 +339,7 @@ try {
   const replies=await evaluate('window.t13Replies')
   assert.equal(replies.filter(x=>x==='ok').length,5)
   assert.equal(replies.filter(x=>typeof x==='string' && x.includes('查询次数过多')).length,1)
-  await sleep(5100)
+  await until(()=>feedRedis('EXISTS','rate_limit:v2:shop:127.0.0.1')==='0','T13 Redis window expiry')
   assert.ok(Array.isArray(await api('axios.get("/shop/of/type?typeId=1").then(r=>r.data)')))
   console.log('T13 browser 429 message and window recovery passed')
   await session(renewed)

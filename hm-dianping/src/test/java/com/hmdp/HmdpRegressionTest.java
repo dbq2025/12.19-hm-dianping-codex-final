@@ -130,6 +130,9 @@ public final class HmdpRegressionTest {
             throw new IllegalStateException("Launch with regression/Test-Hmdp.ps1");
         }
 
+        if ("1".equals(System.getenv("HMDP_REGRESSION_DEMO"))) {
+            System.setProperty("hmdp.payment.seconds", "120");
+        }
         SpringApplication application = new SpringApplication(HmDianPingApplication.class);
         application.addInitializers(context -> context.addBeanFactoryPostProcessor(factory -> {
             AbstractBeanDefinition definition = (AbstractBeanDefinition) factory.getBeanDefinition("redissonClient");
@@ -146,7 +149,7 @@ public final class HmdpRegressionTest {
                 "--hmdp.cache.voucher-list.mode=" + (args.length > 0 && "cache12".equals(args[0]) ? "caffeine" : "mysql"),
                 "--hmdp.seckill.consume=false",
                 "--hmdp.limiter.shop.limit=5", "--hmdp.limiter.code.limit=" + (args.length>0 && "limit13".equals(args[0]) ? "3" : "10000"),
-                "--hmdp.limiter.user.limit=" + (args.length>0 && "limit13".equals(args[0]) ? "5" : "10000"),
+                "--hmdp.limiter.user.limit=" + ("1".equals(System.getenv("HMDP_BENCHMARK")) || args.length>0 && "limit13".equals(args[0]) ? "5" : "10000"),
                 "--hmdp.limiter.activity.limit=" + (args.length>0 && "limit13".equals(args[0]) ? "8" : "2000"),
                 "--hmdp.limiter.activity.window-ms=" + (args.length>0 && "limit13".equals(args[0]) ? "5000" : "1000"),
                 "--hmdp.observation.interval-ms=" + (args.length>0 && "limit13".equals(args[0]) ? "1000" : "10000"),
@@ -236,7 +239,24 @@ public final class HmdpRegressionTest {
             if (args.length!=0) throw new IllegalArgumentException("Unknown regression command");
             if ("serve".equals(mode)) {
                 Path stopSignal = Paths.get(runDirectory, "stop");
+                boolean demo = "1".equals(System.getenv("HMDP_REGRESSION_DEMO"));
+                org.springframework.kafka.listener.MessageListenerContainer demoListener = null;
+                if (demo) {
+                    JdbcTemplate db = context.getBean(JdbcTemplate.class);
+                    for (int number : new int[]{181, 182}) {
+                        db.update("INSERT INTO tb_user(phone,nick_name) VALUES (?,?)", phone(number), "T14 demo merchant " + number);
+                        db.update("INSERT INTO tb_shop_merchant(user_id,shop_id) SELECT id,? FROM tb_user WHERE phone=?",
+                                number == 181 ? 1 : 2, phone(number));
+                    }
+                    demoListener = context.getBean(KafkaListenerEndpointRegistry.class).getListenerContainer("seckill-v1");
+                    System.out.println("T14 demo ready: two isolated merchants; create consume file to start the Kafka listener");
+                }
+                Path consumeSignal = Paths.get(runDirectory, "consume");
                 while (!Files.exists(stopSignal)) {
+                    if (demoListener != null) {
+                        if (Files.exists(consumeSignal) && !demoListener.isRunning()) demoListener.start();
+                        if (!Files.exists(consumeSignal) && demoListener.isRunning()) demoListener.stop();
+                    }
                     Thread.sleep(250);
                 }
             } else {
@@ -255,6 +275,13 @@ public final class HmdpRegressionTest {
     }
 
     private void run() {
+        if ("1".equals(System.getenv("HMDP_BENCHMARK"))) {
+            verify("T14 cache comparison", this::benchmarkCache);
+            if (failed == 0) verify("T14 seckill benchmark", this::benchmarkSeckill);
+            System.out.printf("REGRESSION TOTAL: %d passed, %d failed%n", passed, failed);
+            if (failed != 0) throw new AssertionError("T14 benchmark failed");
+            return;
+        }
         if ("1".equals(System.getenv("HMDP_CACHE_ONLY"))) {
             verify("T12 isolated merchant fixture",()->{
                 merchant=login(181);
@@ -266,6 +293,15 @@ public final class HmdpRegressionTest {
             if(failed!=0) throw new AssertionError("T12 targeted regression failed");
             return;
         }
+        verify("T14 fresh Compose schema before migration tests", () -> {
+            assertEquals(9, num("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() " +
+                    "AND table_name IN ('tb_seckill_order_result','tb_shop_merchant','tb_blog_upload','tb_order_return'," +
+                    "'tb_mock_payment','tb_order_redemption','tb_order_refund','tb_blog_like','tb_cache_invalidation')"));
+            assertEquals(1, num("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() " +
+                    "AND table_name='tb_seckill_voucher' AND column_name='init_state'"));
+            assertEquals(2, num("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() " +
+                    "AND table_name='tb_voucher_order' AND column_name IN ('regular_request_id','close_reason')"));
+        });
         verify("login, code expiry, token refresh and session isolation", this::loginAndSession);
         verify("T07 code and logout", this::sessions);
         verify("daily sign-in and streak", this::signIn);
@@ -343,6 +379,216 @@ public final class HmdpRegressionTest {
         if (failed > 0) {
             throw new AssertionError("Regression failures: " + failed);
         }
+    }
+
+    private void benchmarkCache() throws Exception {
+        BenchmarkSqlCounter counter = new BenchmarkSqlCounter();
+        context.getBean(org.apache.ibatis.session.SqlSessionFactory.class).getConfiguration().addInterceptor(counter);
+        com.hmdp.config.VoucherCacheProperties config = context.getBean(com.hmdp.config.VoucherCacheProperties.class);
+        com.hmdp.service.cache.VoucherListCacheService cache =
+                context.getBean(com.hmdp.service.cache.VoucherListCacheService.class);
+        String path = "/voucher/list/1";
+        JsonNode expected = get(path, null);
+        assertTrue(expected.isArray() && expected.size() > 0, "Benchmark requires a nonempty fixture");
+        String[] modes = {"mysql", "redis", "caffeine"};
+        List<Map<String, Object>> windows = new ArrayList<>();
+        ExecutorService workers = Executors.newFixedThreadPool(16);
+        try {
+            for (String mode : modes) {
+                config.setMode(mode);
+                for (int i = 0; i < 30; i++) assertEquals(expected, get(path, null));
+            }
+            for (int round = 0; round < 3; round++) {
+                for (int offset = 0; offset < modes.length; offset++) {
+                    String mode = modes[(round + offset) % modes.length];
+                    config.setMode(mode);
+                    cache.invalidateLocal(1L);
+                    context.getBean(com.hmdp.utils.CacheClient.class).invalidate(CACHE_VOUCHER_LIST_KEY + 1);
+                    windows.add(cacheWindow(workers, counter, expected, path, mode, round + 1, "cold"));
+                    assertEquals(expected, get(path, null));
+                    windows.add(cacheWindow(workers, counter, expected, path, mode, round + 1, "warm"));
+                }
+            }
+        } finally {
+            workers.shutdownNow();
+            config.setMode("mysql");
+            writeBenchmark("t14-cache.json", windows);
+        }
+        assertEquals(18, windows.size());
+        for (Map<String, Object> window : windows) {
+            assertEquals(0, window.get("failures"), window.toString());
+            long queries = ((Number) window.get("sqlQueries")).longValue();
+            int total = ((Number) window.get("requests")).intValue();
+            assertTrue(total >= 16);
+            assertEquals("mysql".equals(window.get("mode")) ? total :
+                    "cold".equals(window.get("phase")) ? 1 : 0, queries);
+        }
+    }
+
+    private Map<String, Object> cacheWindow(ExecutorService workers, BenchmarkSqlCounter counter,
+                                               JsonNode expected, String path, String mode, int round,
+                                               String phase) throws Exception {
+        List<Long> latencies = Collections.synchronizedList(new ArrayList<>());
+        List<Long> first = Collections.synchronizedList(new ArrayList<>());
+        java.util.concurrent.atomic.AtomicInteger failures = new java.util.concurrent.atomic.AtomicInteger();
+        List<Future<?>> tasks = new ArrayList<>();
+        java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(16);
+        java.util.concurrent.atomic.AtomicLong started = new java.util.concurrent.atomic.AtomicLong();
+        counter.queries.set(0);
+        for (int i = 0; i < 16; i++) {
+            tasks.add(workers.submit(() -> {
+                ready.countDown();
+                gate.await();
+                boolean initialRequest = true;
+                while (System.nanoTime() - started.get() < TimeUnit.SECONDS.toNanos(2)) {
+                    long begin = System.nanoTime();
+                    try {
+                        if (!expected.equals(get(path, null))) failures.incrementAndGet();
+                    } catch (Exception | AssertionError failure) {
+                        failures.incrementAndGet();
+                    }
+                    long micros = TimeUnit.NANOSECONDS.toMicros(System.nanoTime() - begin);
+                    latencies.add(micros);
+                    if (initialRequest) first.add(micros);
+                    initialRequest = false;
+                }
+                return null;
+            }));
+        }
+        assertTrue(ready.await(5, TimeUnit.SECONDS));
+        started.set(System.nanoTime());
+        gate.countDown();
+        for (Future<?> task : tasks) task.get(45, TimeUnit.SECONDS);
+        double seconds = (System.nanoTime() - started.get()) / 1e9;
+        long queries = counter.queries.get();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("mode", mode);
+        result.put("round", round);
+        result.put("phase", phase);
+        result.put("concurrency", 16);
+        result.put("seconds", seconds);
+        result.put("requests", latencies.size());
+        result.put("failures", failures.get());
+        result.put("successPerSecond", (latencies.size() - failures.get()) / seconds);
+        result.put("sqlQueries", queries);
+        result.put("effectiveCacheHitRate", 1.0 - (double) queries / latencies.size());
+        result.put("p95Micros", percentile(latencies, .95));
+        result.put("p99Micros", percentile(latencies, .99));
+        result.put("firstRequestMicros", first);
+        result.put("latenciesMicros", latencies);
+        System.out.printf("T14_CACHE %s round=%d %s requests=%d failures=%d SQL=%d P95us=%d P99us=%d%n",
+                mode, round, phase, latencies.size(), failures.get(), queries,
+                percentile(latencies, .95), percentile(latencies, .99));
+        return result;
+    }
+
+    private static long percentile(List<Long> values, double fraction) {
+        List<Long> sorted = new ArrayList<>(values);
+        Collections.sort(sorted);
+        return sorted.isEmpty() ? -1 : sorted.get((int) Math.ceil(sorted.size() * fraction) - 1);
+    }
+
+    private void writeBenchmark(String name, Object value) throws Exception {
+        json.writerWithDefaultPrettyPrinter().writeValue(
+                Paths.get(System.getenv("HMDP_REGRESSION_RUN_DIR"), name).toFile(), value);
+    }
+
+    private void benchmarkSeckill() throws Exception {
+        merchant = login(181);
+        database.update("INSERT INTO tb_shop_merchant VALUES (?,1)", merchant.id);
+        org.springframework.kafka.listener.MessageListenerContainer listener = listeners.getListenerContainer("seckill-v1");
+        listener.start();
+        await(() -> listener.getAssignedPartitions() != null && !listener.getAssignedPartitions().isEmpty(), 30);
+        long warm = addVoucher("T14 producer warmup");
+        Account warmUser = login(180);
+        long warmOrder = success(reserve(warm, warmUser)).asLong();
+        await(() -> num("SELECT COUNT(*) FROM tb_seckill_order_result WHERE order_id=? AND result='CREATED'", warmOrder) == 1, 30);
+        long voucher = success(request(HttpMethod.POST, "/voucher/seckill", merchant,
+                voucherBody("T14 benchmark").put("stock", 48))).asLong();
+        List<Account> clients = new ArrayList<>();
+        for (int i = 200; i < 296; i++) clients.add(login(i));
+        assertEquals(96, clients.stream().map(a -> a.id).distinct().count());
+        ExecutorService workers = Executors.newFixedThreadPool(32);
+        List<Callable<Map<String, Object>>> calls = new ArrayList<>();
+        for (Account account : clients) {
+            calls.add(() -> {
+                long begin = System.nanoTime();
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("userId", account.id);
+                try {
+                    ResponseEntity<JsonNode> response = reserve(voucher, account);
+                    row.put("http", response.getStatusCodeValue());
+                    JsonNode body = response.getBody();
+                    if (response.getStatusCodeValue() == 200 && body != null && body.path("success").asBoolean()) {
+                        row.put("outcome", "accepted");
+                        row.put("orderId", body.path("data").asText());
+                    } else if (body != null && EMPTY_STOCK.equals(body.path("errorMsg").asText())) {
+                        row.put("outcome", "soldOut");
+                    } else {
+                        row.put("outcome", response.getStatusCodeValue() == 429 ? "limited" : "error");
+                    }
+                } catch (Exception failure) {
+                    row.put("outcome", "error");
+                }
+                row.put("latencyMicros", TimeUnit.NANOSECONDS.toMicros(System.nanoTime() - begin));
+                return row;
+            });
+        }
+        List<Map<String, Object>> samples = new ArrayList<>();
+        long start = System.nanoTime();
+        double requestSeconds;
+        try {
+            List<Future<Map<String, Object>>> results = workers.invokeAll(calls, 45, TimeUnit.SECONDS);
+            requestSeconds = (System.nanoTime() - start) / 1e9;
+            for (Future<Map<String, Object>> future : results) {
+                samples.add(future.get());
+            }
+        } finally {
+            workers.shutdownNow();
+            writeBenchmark("t14-seckill-requests.json", samples);
+        }
+        Map<Long, Long> accepted = new LinkedHashMap<>();
+        List<Long> acceptedLatencies = new ArrayList<>();
+        Map<String, Long> outcomes = new TreeMap<>();
+        for (Map<String, Object> sample : samples) {
+            String outcome = sample.get("outcome").toString();
+            outcomes.merge(outcome, 1L, Long::sum);
+            if ("accepted".equals(outcome)) {
+                assertNull(accepted.put(Long.parseLong(sample.get("orderId").toString()), (Long) sample.get("userId")));
+                acceptedLatencies.add((Long) sample.get("latencyMicros"));
+            }
+        }
+        await(() -> num("SELECT COUNT(*) FROM tb_seckill_order_result WHERE voucher_id=? AND result='CREATED'", voucher) == accepted.size(), 30);
+        assertPersisted(voucher, accepted);
+        await(() -> redis.opsForZSet().size("seckill:created:" + voucher) == accepted.size() + 1L, 10);
+        double settledSeconds = (System.nanoTime() - start) / 1e9;
+        for (Map.Entry<Long, Long> entry : accepted.entrySet()) {
+            assertEquals(1, num("SELECT COUNT(*) FROM tb_seckill_order_result WHERE order_id=? AND user_id=? AND voucher_id=? AND result='CREATED'",
+                    entry.getKey(), entry.getValue(), voucher));
+            assertEquals(entry.getKey().toString(), redis.opsForHash().get("seckill:buyers:" + voucher, entry.getValue().toString()));
+        }
+        int dbStock = num("SELECT stock FROM tb_seckill_voucher WHERE voucher_id=?", voucher);
+        int redisStock = Integer.parseInt(redis.opsForValue().get(SECKILL_STOCK_KEY + voucher));
+        assertEquals(0, dbStock);
+        assertEquals(dbStock, redisStock);
+        assertEquals(49L, redis.opsForHash().size("seckill:buyers:" + voucher).longValue());
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("voucherId", voucher);
+        report.put("outcomes", outcomes);
+        report.put("requestSeconds", requestSeconds);
+        report.put("settledSeconds", settledSeconds);
+        report.put("acceptedPerSecond", accepted.size() / requestSeconds);
+        report.put("settledPerSecond", accepted.size() / settledSeconds);
+        report.put("acceptedP95Micros", percentile(acceptedLatencies, .95));
+        report.put("acceptedP99Micros", percentile(acceptedLatencies, .99));
+        report.put("mysqlStock", dbStock);
+        report.put("redisStock", redisStock);
+        report.put("acceptedOrderToUser", accepted);
+        writeBenchmark("t14-seckill.json", report);
+        assertEquals(48, accepted.size());
+        assertEquals(48L, outcomes.getOrDefault("soldOut", 0L).longValue());
+        assertEquals(2, outcomes.size(), outcomes.toString());
     }
 
     private void verify(String name, Scenario scenario) {
@@ -623,7 +869,8 @@ public final class HmdpRegressionTest {
     }
 
     private void rateLimit() throws InterruptedException {
-        Thread.sleep(5100); // The preceding GEO case uses the same method-level window.
+        // The preceding GEO case shares this window. Wait on Redis rather than the host clock.
+        await(() -> !redis.hasKey("rate_limit:v2:shop:127.0.0.1"), 12);
         for (int request = 0; request < 5; request++) {
             assertTrue(get(SHOP_CATEGORY, null).isArray());
         }
@@ -631,7 +878,7 @@ public final class HmdpRegressionTest {
         assertEquals(429, rejected.getStatusCodeValue());
         assertTrue(rejected.getBody().path("errorMsg").asText().contains("查询次数过多"));
         assertNotNull(rejected.getHeaders().getFirst("Retry-After"));
-        Thread.sleep(5100);
+        await(() -> !redis.hasKey("rate_limit:v2:shop:127.0.0.1"), 12);
         assertTrue(get(SHOP_CATEGORY, null).isArray());
     }
 
@@ -985,7 +1232,7 @@ public final class HmdpRegressionTest {
     }
 
     private void movement11() throws Exception {
-        Thread.sleep(5100); // isolate the existing method rate window
+        await(() -> !redis.hasKey("rate_limit:v2:shop:127.0.0.1"), 12);
         String path="/shop/of/type?typeId=9911&x=120&y=30";
         database.update("insert into tb_shop(id,name,type_id,images,address,x,y,sold,comments,score) values(99011,'Moved',9911,'','test',120,30,0,0,50)");
         assertEquals(1,get(path,null).size());

@@ -13,7 +13,7 @@
 
 ## 本地启动参考（Windows PowerShell）
 
-准备 JDK 8、Maven、Docker Compose 和 Windows 版 Nginx。以下步骤针对本地开发，迁移基线只做了静态检查。
+准备 JDK 8、Maven、Docker Compose 和 Windows 版 Nginx。以下步骤针对本地开发。V3 从独立新卷重建的验证见 T14，已有开发卷升级尚未执行。
 
 1. 在仓库根目录将 `.env.example` 复制为 `.env`，设置两个不同的本地密码。已有配置请保留。执行 `docker compose up -d`，用 `docker compose ps` 检查依赖状态。新建空 MySQL 数据卷时会导入[初始化 SQL](hm-dianping/src/main/resources/db/hmdp.sql)，其中含删表语句，勿在已有业务库执行。
 2. 后端默认连接本机 3306 并使用 root。Compose 映射到 3307，应用用户为 hmdp。Compose 的环境文件不会自动传给本机 Maven。请在同一个 PowerShell 窗口执行以下命令，提示输入时填写 `.env` 中的 `MYSQL_PASSWORD`。
@@ -75,6 +75,19 @@
 
 ## 回归与已知限制
 
-- 在仓库根目录用 PowerShell 7 运行 `.\regression\Test-Hmdp.ps1`。先按[回归说明](regression/README.md)配置 `-JavaHome` 和 `-MavenWork`。默认路径依赖旧开发机的 JDK 和离线缓存。脚本会创建隔离环境并在退出时清理本轮容器和卷。说明中的运行记录来自迁移前。
+### V3 一键验收与性能复现
+
+无需启动个人开发库。从根目录分别执行以下命令，两个入口都会从独立空卷导入种子数据、T02/T03 和 T07～T12 增量 SQL，绑定回环端口，结束后回收各自资源。T02 预检和迁移通过同一个 MySQL 客户端会话执行。
+
+```powershell
+pwsh -NoProfile -File ./regression/Test-Hmdp.ps1 -Benchmark
+pwsh -NoProfile -File ./regression/Test-Hmdp.ps1 -Browser
+```
+
+两条命令顺序执行，避免争用隔离端口。按 [T14 压测与交付](docs/T14-压测与交付.md) 查看三档缓存、秒杀吞吐、逐单核对及实测边界。浏览器演示可用 `-Serve` 启动独立环境，操作方法见 [回归说明](regression/README.md)。
+
+正常启动后端时，启用 Kafka 订单消费需设置 `HMDP_SECKILL_CONSUME=true`，需要自动恢复时同时设置 `HMDP_RECOVERY_ENABLED=true`。现有开发卷迁移另行安排，新环境可直接使用 Compose 的增量脚本。券列表继续默认 MySQL，可通过启动参数 `--hmdp.cache.voucher-list.mode=redis` 或 `caffeine` 切换。手动演示推荐使用隔离的 `-Serve -Demo`，见 [五分钟交易演示](regression/README.md#五分钟交易演示)。
+
+- 在仓库根目录用 PowerShell 7 运行 `.\regression\Test-Hmdp.ps1`。先按[回归说明](regression/README.md)配置 `-JavaHome` 和 `-MavenWork`。默认路径依赖旧开发机的 JDK 和离线缓存。脚本会创建隔离环境并在退出时清理本轮容器和卷。历史验收记录按任务编号查看。
 - 秒杀消费和自动恢复默认关闭，拿到受理单号后仍需核对 MySQL 落库和库存。
 - 项目仅供本地开发，勿公开运行日志或直接将演示环境暴露到公网。

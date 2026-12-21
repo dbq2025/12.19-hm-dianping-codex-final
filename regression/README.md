@@ -23,6 +23,23 @@ $project = '替换为脚本输出的 Regression project'
 docker exec "${project}-redis-1" redis-cli GET login:code:13890000990
 ```
 
+### 五分钟交易演示
+
+使用 `pwsh -NoProfile -File ./regression/Test-Hmdp.ps1 -Serve -Demo`。独立空卷自动绑定两个虚构商户 `13890000181`（门店 1）、`13890000182`（门店 2）；买家可用 `13890000990`、`13890000991`。从上述隔离 Redis 取各自验证码，使用两个浏览器独立会话。演示环境仅将新订单付款期限缩短到 120 秒，自动关单开启。
+
+1. 商户 181 登录后从「我的」进入商户管理，给门店 1 发布 5 份秒杀券，设置立即开始且未来结束。买家进入相应门店抢券，打开订单，刷新仍能找到原号。初始消费者暂停，页面展示处理中。
+2. 从启动输出复制 Run directory 到 PowerShell 变量 `$runDirectory`，执行 `New-Item -ItemType File -Path (Join-Path $runDirectory 'consume')`。消费者会在本轮进程中启动，买家刷新后原订单进入待付款，模拟支付并出示核销码，商户 181 核销，商户 182 无权限。
+3. 第二位买家再抢一单，等待 120 秒及定时扫描后变为已取消，余量回补；原买家不能重新购买同场秒杀。对照 `-Browser` 的自动化断言和 T14 压测报告。
+4. 演示结束执行 `New-Item -ItemType File -Path (Join-Path $runDirectory 'stop')`，启动脚本退出并回收资源。需要再次暂停消费时可移除本轮目录下的 `consume` 文件。
+
+## T14 压测入口
+
+从根目录执行 `pwsh -NoProfile -File ./regression/Test-Hmdp.ps1 -Benchmark`，与 `-Browser` 分开运行。试验采用相同的种子券、16 个并发客户端、2 秒发压窗口，3 轮交替三种缓存模式，每种模式均包含冷缓存及预热窗口。缓存命中率按避免 DB 回源的请求比例计算，包括等待热点重建后取到缓存的请求。保留实际结束时长、首批请求延迟和全部延迟样本。
+
+另创建新活动和 96 个虚构买家（48 份库存、32 并发），提前启动消费者并用独立活动预热生产者。结果按受理、缺货、限流和错误分类，再按订单号逐笔核对 MySQL 和 Redis；T13 日志补充从 Redis 受理到消费者建单的耗时。
+
+输出位于本轮目录：`t14-cache.json`、`t14-seckill-requests.json`、`t14-seckill.json`、`t13-summary.json` 与 `t14-summary.json`。可执行 `pwsh -NoProfile -File ./regression/Summarize-T14.ps1 -RunDirectory <本轮目录>` 重算摘要。完整交付与限制见 [T14 任务页](../docs/T14-压测与交付.md)。
+
 ## T13 验证入口
 
 全量命令仍为 pwsh -NoProfile -File ./regression/Test-Hmdp.ps1 -Browser。固定时间脚本、双配额和第二 JVM HTTP 验证共享独立 Redis；主 JVM 为历史测试提高验证码与单用户额度，第二 JVM 专项采用较低阈值，商铺分类专项为 5 次/5 秒。
